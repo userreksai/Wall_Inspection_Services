@@ -1,0 +1,231 @@
+"""离线单元测试：python -m unittest discover -s tests"""
+import copy
+import datetime as dt
+import os
+import sys
+import unittest
+from unittest import mock
+
+import requests
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import boce  # noqa: E402
+import main  # noqa: E402
+from domains import normalize_domain  # noqa: E402
+from lark_api import cell_text, col_index, col_letter  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class Resp:
+    def __init__(self, data):
+        self.data = data
+        self.status_code = 200
+
+    def json(self):
+        return self.data
+
+
+class FakeSession:
+    """模拟 boce：wall 把 bad-wall.* 判为被墙，pollute 把 bad-pol.* 判为污染。"""
+
+    def __init__(self, wall_override=None, timeout_hosts=()):
+        self.calls = []
+        self.wall_override = wall_override or {}
+        self.timeout_hosts = set(timeout_hosts)
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append((url, dict(params or {})))
+        if url.endswith("/balance"):
+            return Resp({"error_code": 0, "error": "", "data": {"balance": 1.0, "point": 999999}})
+        hosts = params["host"].split(",")
+        if self.timeout_hosts & set(hosts):
+            raise requests.Timeout("timeout")
+        data = {}
+        for h in hosts:
+            if url.endswith("/wall"):
+                if h in self.wall_override:
+                    v = self.wall_override[h]
+                    data[h] = v.pop(0) if isinstance(v, list) else v
+                else:
+                    data[h] = 1 if h.startswith("bad-wall") else 0
+            else:
+                data[h] = 1 if h.startswith("bad-pol") else 0
+        return Resp({"error_code": 0, "error": "", "data": data})
+
+
+class FakeLark:
+    def __init__(self, sheets):
+        self.sheets = sheets  # name -> values
+        self.writes = {}
+
+    def find_sheet(self, token, title):
+        return {"sheet_id": "id_" + title, "title": title,
+                "grid_properties": {"row_count": 100, "column_count": 10}}
+
+    def read_range(self, token, rng):
+        sid = rng.split("!")[0]
+        return self.sheets[sid[3:]]
+
+    def write_cells(self, token, sheet_id, cells, chunk=100):
+        self.writes.setdefault(sheet_id, []).extend(cells)
+
+
+def load_cfg():
+    with open(os.path.join(ROOT, "config.example.yaml"), encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    p = os.path.join(ROOT, "tests", "_tmp_cfg.yaml")
+    raw["boce"]["key"] = "testkey"
+    with open(p, "w", encoding="utf-8") as f:
+        yaml.safe_dump(raw, f, allow_unicode=True)
+    try:
+        return main.load_config(p)
+    finally:
+        os.remove(p)
+
+
+class TestHelpers(unittest.TestCase):
+    def test_cols(self):
+        self.assertEqual(col_index("A"), 1)
+        self.assertEqual(col_index("h"), 8)
+        self.assertEqual(col_index("AA"), 27)
+        self.assertEqual(col_letter(27), "AA")
+
+    def test_cell_text(self):
+        self.assertEqual(cell_text([{"type": "url", "text": "a.com", "link": "http://a.com"}]), "a.com")
+        self.assertEqual(cell_text(20261123.0), "20261123")
+        self.assertEqual(cell_text(None), "")
+
+    def test_normalize(self):
+        self.assertEqual(normalize_domain(" https://WWW.Abc.com/x?y=1 "), "www.abc.com")
+        self.assertEqual(normalize_domain("abc.com:8080"), "abc.com")
+        self.assertEqual(normalize_domain("中国.com"), "xn--fiqs8s.com")
+        self.assertIsNone(normalize_domain("域名"))
+        self.assertIsNone(normalize_domain("1.2.3.4"))
+        self.assertIsNone(normalize_domain("abc"))
+
+
+class TestBoce(unittest.TestCase):
+    def make(self, sess, **kw):
+        sleeps = []
+        c = boce.BoceClient("k", sleep=sleeps.append, session=sess, **kw)
+        return c, sleeps
+
+    def test_batch_and_throttle(self):
+        sess = FakeSession()
+        c, sleeps = self.make(sess, batch_size=2, min_interval_seconds=15)
+        hosts = ["a.com", "bad-wall.com", "c.com", "d.com", "e.com"]
+        r = c.check(boce.WALL, hosts)
+        self.assertEqual(len(sess.calls), 3)          # 5 个域名 / 每批 2 个
+        self.assertTrue(all(0 < s <= 15 for s in sleeps))
+        self.assertEqual(len(sleeps), 2)              # 每两次请求之间都等待
+        self.assertEqual(r["bad-wall.com"].text(boce.WALL), "被墙")
+        self.assertEqual(r["a.com"].text(boce.WALL), "正常")
+
+    def test_timeout_not_retried(self):
+        sess = FakeSession(timeout_hosts={"a.com"})
+        c, _ = self.make(sess, batch_size=10)
+        r = c.check(boce.POLLUTE, ["a.com", "b.com"])
+        self.assertEqual(len(sess.calls), 1)          # 超时不重发
+        self.assertEqual(r["a.com"].text(boce.POLLUTE), "检测超时")
+        self.assertTrue(r["b.com"].failed)
+
+    def test_no_resource_retry(self):
+        sess = FakeSession(wall_override={"a.com": [3, 1]})
+        c, sleeps = self.make(sess, no_resource_retries=1, no_resource_retry_delay=60)
+        r = c.check(boce.WALL, ["a.com", "b.com"])
+        self.assertEqual(len(sess.calls), 2)
+        self.assertEqual(sess.calls[1][1]["host"], "a.com")   # 只重试暂无资源的域名
+        self.assertIn(60, sleeps)
+        self.assertEqual(r["a.com"].text(boce.WALL), "被墙")
+
+    def test_fatal(self):
+        class S(FakeSession):
+            def get(self, url, params=None, timeout=None):
+                self.calls.append(url)
+                return Resp({"error_code": 3, "error": "波点不足", "data": None})
+        sess = S()
+        c, _ = self.make(sess, batch_size=1)
+        with self.assertRaises(boce.BoceFatal):
+            c.check(boce.WALL, ["a.com", "b.com"])
+        self.assertEqual(len(sess.calls), 1)          # 立刻停止
+
+    def test_www_lookup(self):
+        self.assertEqual(boce._lookup({"www.a.com": 1}, "a.com"), 1)
+        self.assertEqual(boce._lookup({"A.com": 0}, "a.com"), 0)
+
+
+class TestRun(unittest.TestCase):
+    def test_full_run(self):
+        cfg = load_cfg()
+        lark = FakeLark({
+            "20261115购买": [
+                ["域名", "原cdn", "中转cname-1", "归属", "cname-2", "归属", "检测结果"],
+                ["bad-wall.com", "cdn-x"],
+                ["ok.com"],
+                [],
+                ["备注"],
+            ],
+            "20261122购买": [
+                ["域名", "买之前拦截检测", 20261123, 202611022, 20261123, 20261124, "检测", "检测结果"],
+                ["bad-pol.com", "", "", "d值", "e值", "", "g值"],
+                ["https://ok.com/path"],
+                ["bad-wall.com"],
+            ],
+        })
+        sess = FakeSession()
+        client = boce.BoceClient("k", sleep=lambda s: None, session=sess)
+        sent = []
+        with mock.patch.object(main, "send_notify", lambda cfg, lk, t, lines: sent.append((t, lines))):
+            text = main.run_once(cfg, lark=lark, client=client)
+
+        # 去重：bad-wall.com / ok.com / bad-pol.com 共 3 个域名，2 项检测 -> 2 次请求 + 1 次余额
+        self.assertEqual(len(sess.calls), 3)
+
+        w15 = dict(lark.writes["id_20261115购买"])
+        self.assertEqual(set(w15), {"G2", "G3"})       # 非法域名行 “备注” 不写
+        self.assertTrue(w15["G2"].startswith("被墙:被墙 | 污染:正常"))
+        w22 = dict(lark.writes["id_20261122购买"])
+        self.assertEqual(set(w22), {"H2", "H3", "H4"})
+        self.assertTrue(w22["H2"].startswith("被墙:正常 | 污染:被污染"))
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("【20261115购买】\nbad-wall.com - 被墙\n    原cdn: cdn-x", text)
+        self.assertIn("【20261122购买】\nbad-pol.com - 被污染\n    202611022: d值 | 20261123: e值 | 检测: g值",
+                      text)
+        self.assertIn("bad-wall.com - 被墙", text.split("【20261122购买】")[1])
+
+    def test_empty_shows_kong(self):
+        cfg = load_cfg()
+        lark = FakeLark({"20261115购买": [["域名"], ["ok.com"]], "20261122购买": [["域名"]]})
+        client = boce.BoceClient("k", sleep=lambda s: None, session=FakeSession())
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            text = main.run_once(cfg, lark=lark, client=client)
+        self.assertIn("【20261115购买】\n空", text)
+        self.assertIn("【20261122购买】\n空", text)
+
+    def test_limit(self):
+        cfg = copy.deepcopy(load_cfg())
+        cfg["boce"]["max_domains_per_run"] = 1
+        lark = FakeLark({"20261115购买": [["域名"], ["a.com"], ["b.com"]], "20261122购买": [["域名"]]})
+        sess = FakeSession()
+        client = boce.BoceClient("k", sleep=lambda s: None, session=sess)
+        with self.assertRaises(boce.BoceFatal):
+            main.run_once(cfg, lark=lark, client=client, notify=False)
+        self.assertEqual(sess.calls, [])
+
+    def test_next_run(self):
+        cfg = load_cfg()
+        z = main.tz(cfg)
+        now = dt.datetime(2026, 12, 7, 10, 0, tzinfo=z)
+        self.assertEqual(main.next_run(cfg, now), dt.datetime(2026, 12, 7, 21, 0, tzinfo=z))
+        now = dt.datetime(2026, 12, 7, 22, 0, tzinfo=z)
+        self.assertEqual(main.next_run(cfg, now), dt.datetime(2026, 12, 8, 9, 0, tzinfo=z))
+        cfg["schedule"]["interval_minutes"] = 120
+        self.assertEqual(main.next_run(cfg, now), now + dt.timedelta(hours=2))
+
+
+if __name__ == "__main__":
+    unittest.main()
