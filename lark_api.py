@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -60,12 +60,37 @@ def cell_text(v: Any) -> str:
     return str(v).strip()
 
 
+def normalize_base_url(url: str) -> str:
+    """只保留 协议+域名，并把企业租户域名换成开放平台域名：
+    https://xxx.larksuite.com/sheets/abc   -> https://open.larksuite.com
+    https://open.larksuite.com/open-apis/  -> https://open.larksuite.com
+    open.feishu.cn                         -> https://open.feishu.cn
+    """
+    url = (url or "").strip() or "https://open.larksuite.com"
+    if "://" not in url:
+        url = "https://" + url
+    host = (urlparse(url).hostname or "").lower()
+    if host == "larksuite.com" or host.endswith(".larksuite.com"):
+        host = "open.larksuite.com"
+    elif host == "feishu.cn" or host.endswith(".feishu.cn"):
+        host = "open.feishu.cn"
+    elif host == "larkoffice.com" or host.endswith(".larkoffice.com"):
+        host = "open.larkoffice.com"
+    if not host:
+        raise LarkError(f"lark.base_url 配置不正确: {url!r}")
+    return f"https://{host}"
+
+
 class LarkAPI:
     def __init__(self, app_id: str, app_secret: str,
                  base_url: str = "https://open.larksuite.com", timeout: int = 30):
         self.app_id = app_id
         self.app_secret = app_secret
-        self.base = base_url.rstrip("/")
+        self.base = normalize_base_url(base_url)
+        if self.base.rstrip("/") != (base_url or "").strip().rstrip("/"):
+            log.info("lark.base_url %r 已规范为 %s", base_url, self.base)
+        if not app_id or app_id.startswith("cli_xxx") or not app_secret or app_secret.startswith("xxx"):
+            raise LarkError("lark.app_id / lark.app_secret 未配置")
         self.timeout = timeout
         self._token: Optional[str] = None
         self._token_exp = 0.0
@@ -75,15 +100,21 @@ class LarkAPI:
     def token(self) -> str:
         if self._token and time.time() < self._token_exp - 120:
             return self._token
-        r = self.s.post(f"{self.base}/open-apis/auth/v3/tenant_access_token/internal",
-                        json={"app_id": self.app_id, "app_secret": self.app_secret},
-                        timeout=self.timeout)
+        url = f"{self.base}/open-apis/auth/v3/tenant_access_token/internal"
+        try:
+            r = self.s.post(url, json={"app_id": self.app_id, "app_secret": self.app_secret},
+                            timeout=self.timeout)
+        except requests.RequestException as e:
+            raise LarkError(f"获取 tenant_access_token 失败: 无法连接 {url}: {e}") from e
         try:
             data = r.json()
         except ValueError:
-            raise LarkError(f"获取 tenant_access_token 失败: HTTP {r.status_code}")
+            raise LarkError(f"获取 tenant_access_token 失败: POST {url} 返回 HTTP {r.status_code}，"
+                            f"内容: {r.text[:200]!r}。请检查 lark.base_url（Lark 国际版 "
+                            f"https://open.larksuite.com，飞书 https://open.feishu.cn）以及服务器能否访问该地址")
         if data.get("code") != 0:
-            raise LarkError(f"获取 tenant_access_token 失败: {data}")
+            raise LarkError(f"获取 tenant_access_token 失败: POST {url} 返回 {data}。"
+                            f"请检查 lark.app_id / lark.app_secret 是否正确、应用是否已发布")
         self._token = data["tenant_access_token"]
         self._token_exp = time.time() + int(data.get("expire", 7200))
         return self._token
