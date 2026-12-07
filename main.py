@@ -153,6 +153,7 @@ def read_sheet(lark: LarkAPI, token: str, sconf: Dict[str, Any], header_rows: in
 # ======================= 结果文字 =======================
 NOT_RUN = CheckResult(None, "未检测")
 # 结果列包含这些文字即视为“上次已判定异常”（对应默认 result_template 的写法）
+GROUP_ORDER = ["被墙+被污染", "疑似被墙+被污染", "仅被墙", "仅疑似被墙", "仅被污染"]
 DEFAULT_SKIP_KEYWORDS = ["被墙:被墙", "被墙:疑似被墙", "污染:被污染"]
 
 
@@ -174,7 +175,6 @@ def build_notification(cfg, sheets: List[SheetData], res: Dict[str, Dict[str, Ch
     lines: List[str] = []
     total_bad = 0
     for sd in sheets:
-        lines.append(f"【{sd.name}】")
         bad, failed = [], []
         seen = set()
         for r in sd.rows:
@@ -191,28 +191,42 @@ def build_notification(cfg, sheets: List[SheetData], res: Dict[str, Dict[str, Ch
                 if WALL in checks and w and w.code == 3:
                     errs.append("被墙检测暂无资源")
                 if errs and r.host not in seen:
-                    failed.append(f"{r.raw} ({'，'.join(errs)})")
+                    failed.append(f"{r.raw}（{'，'.join(errs)}）")
                     seen.add(r.host)
+        total_bad += len(bad)
         if not bad:
-            lines.append(empty)
-        for r, words in bad:
-            total_bad += 1
-            lines.append(f"{r.raw} - {'、'.join(words)}")
-            if r.extras:
-                lines.append("    " + " | ".join(f"{t}: {v}" for t, v in r.extras))
+            lines.append(f"【{sd.name}】{empty}")
+        else:
+            lines.append(f"【{sd.name}】异常 {len(bad)} 个")
+            # 按状态分组：被墙+被污染 / 疑似被墙+被污染 / 仅被墙 / 仅疑似被墙 / 仅被污染，组内按域名排序
+            groups: Dict[str, List[Row]] = {}
+            for r, words in bad:
+                key = "+".join(words) if len(words) > 1 else "仅" + words[0]
+                groups.setdefault(key, []).append(r)
+            for key in sorted(groups, key=lambda k: (GROUP_ORDER.index(k) if k in GROUP_ORDER else 99, k)):
+                rows = sorted(groups[key], key=lambda r: (r.host or "", r.row))
+                fmt = lambda ex: " | ".join(f"{t}: {v}" for t, v in ex)  # noqa: E731
+                common = rows[0].extras if len(rows) > 1 and all(r.extras == rows[0].extras for r in rows) else None
+                head = f"▌{key}  {len(rows)} 个"
+                if common:
+                    head += f"｜{fmt(common)}"
+                lines.append(head)
+                for r in rows:
+                    extra = "" if common is not None or not r.extras else f"｜{fmt(r.extras)}"
+                    lines.append(f"    {r.raw}{extra}")
         skipped = [r for r in sd.rows if r.skipped]
         if skipped:
             if ncfg.get("notify_skipped", False):
-                lines.append(f"之前已判定异常、本轮未检测 {len(skipped)} 个：")
-                lines.extend(f"    {r.raw} ({r.prev})" for r in skipped)
+                lines.append(f"▌之前已判定异常、本轮未检测  {len(skipped)} 个")
+                lines.extend(f"    {r.raw}（{r.prev}）" for r in sorted(skipped, key=lambda r: r.host or ""))
             else:
                 lines.append(f"（另有 {len(skipped)} 个之前已判定被墙/被污染的域名，本轮未检测）")
         if failed and ncfg.get("notify_failed", True):
-            lines.append(f"未取得结果（下轮再测）{len(failed)} 个：")
-            lines.extend("    " + x for x in failed)
+            lines.append(f"▌未取得结果（下轮再测）  {len(failed)} 个")
+            lines.extend("    " + x for x in sorted(failed))
         lines.append("")
     n = len({r.host for sd in sheets for r in sd.rows if r.active})
-    lines.append(f"本轮检测域名 {n} 个，异常 {total_bad} 行。")
+    lines.append(f"本轮检测域名 {n} 个，异常 {total_bad} 个。")
     text = "\n".join(lines)
     return title, [[{"tag": "text", "text": ln}] for ln in lines], text
 
