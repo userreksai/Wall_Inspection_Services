@@ -1,0 +1,9 @@
+# 含密钥的真实配置，不要提交
+config.yaml
+*.log
+*.log.*
+*.lock
+venv/
+.venv/
+__pycache__/
+*.pyc
