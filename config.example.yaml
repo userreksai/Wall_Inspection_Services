@@ -50,6 +50,13 @@ spreadsheet:
 result_template: "被墙:{wall} | 污染:{pollute} | {time}"
 write_back: true                      # false = 只通知不回写表格
 
+# 已判定异常的域名不再重复检测（省波点）：
+# 结果列里已有内容包含下面任一关键字（即上次检测为 被墙 / 疑似被墙 / 被污染 之一），该行本轮跳过，
+# 不调用 boce、不改写结果列。想重新检测某个域名，清空它的结果单元格即可。
+skip_known_bad:
+  enabled: true
+  keywords: ["被墙:被墙", "被墙:疑似被墙", "污染:被污染"]   # 修改了 result_template 时要同步修改
+
 # ---------- 检测频率 / 时间 ----------
 schedule:
   timezone: "Asia/Shanghai"
@@ -67,6 +74,7 @@ notify:
   # 获取方法：python main.py --list-chats
   chat_id: ""
   title: "被墙/污染检测结果"
+  notify_skipped: false               # true = 通知里逐个列出“之前已异常、本轮未检测”的域名；false 只显示数量
   notify_failed: true                 # 是否在通知里列出本轮没拿到结果的域名（超时、平台错误）
   empty_text: "空"                    # 工作表没有被墙/被污染域名时显示的文字
 

@@ -203,6 +203,34 @@ class TestRun(unittest.TestCase):
                       text)
         self.assertIn("bad-wall.com - 被墙", text.split("【20261122购买】")[1])
 
+    def test_skip_known_bad(self):
+        cfg = load_cfg()
+        lark = FakeLark({
+            "20261115购买": [["域名"],
+                           ["bad-wall.com", "", "", "", "", "", "被墙:被墙 | 污染:正常 | 2026-12-06 09:00"],
+                           ["ok.com", "", "", "", "", "", "被墙:正常 | 污染:正常 | 2026-12-06 09:00"]],
+            "20261122购买": [["域名"],
+                           ["bad-pol.com", "", "", "", "", "", "", "被墙:正常 | 污染:被污染 | 2026-12-06"],
+                           ["x.com", "", "", "", "", "", "", "被墙:疑似被墙 | 污染:正常"]],
+        })
+        sess = FakeSession()
+        client = boce.BoceClient("k", sleep=lambda s: None, session=sess)
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            text = main.run_once(cfg, lark=lark, client=client)
+        checked = [c[1]["host"] for c in sess.calls if "host" in c[1]]
+        self.assertEqual(checked, ["ok.com", "ok.com"])          # 只检测上次正常的域名
+        self.assertEqual([c for c, _ in lark.writes["id_20261115购买"]], ["G3"])
+        self.assertNotIn("id_20261122购买", lark.writes)          # 已异常的行不改写
+        self.assertIn("另有 1 个之前已判定被墙/被污染的域名", text)
+        self.assertIn("另有 2 个", text)
+
+        cfg["skip_known_bad"] = {"enabled": False}
+        sess2 = FakeSession()
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            main.run_once(cfg, lark=lark, client=boce.BoceClient("k", sleep=lambda s: None, session=sess2))
+        self.assertEqual(len({c[1]["host"] for c in sess2.calls if "host" in c[1]}), 1)  # 一批 4 个
+        self.assertIn("x.com", sess2.calls[-1][1]["host"])
+
     def test_empty_shows_kong(self):
         cfg = load_cfg()
         lark = FakeLark({"20261115购买": [["域名"], ["ok.com"]], "20261122购买": [["域名"]]})
