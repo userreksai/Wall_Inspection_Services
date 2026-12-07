@@ -97,6 +97,13 @@ class Row:
     raw: str                         # 域名单元格原文
     host: Optional[str]              # 归一化后的域名；None 表示不是合法域名
     extras: List[Tuple[str, str]] = field(default_factory=list)  # [(表头, 值)] 有值的通知列
+    prev: str = ""                   # 结果列里已有的内容
+    skipped: bool = False            # 上次已判定被墙/被污染，本轮不再检测
+
+    @property
+    def active(self) -> bool:
+        """本轮需要检测并回写"""
+        return bool(self.host) and not self.skipped
 
 
 @dataclass
@@ -111,11 +118,11 @@ class SheetData:
 
 
 def read_sheet(lark: LarkAPI, token: str, sconf: Dict[str, Any], header_rows: int,
-               max_rows: int) -> SheetData:
+               max_rows: int, skip_keywords: Optional[List[str]] = None) -> SheetData:
     sh = lark.find_sheet(token, sconf["name"])
     grid = sh.get("grid_properties") or {}
     nrows = min(int(grid.get("row_count") or max_rows), max_rows)
-    cols = [sconf["domain_column"], *sconf["notify_columns"]]
+    cols = [sconf["domain_column"], sconf["result_column"], *sconf["notify_columns"]]
     last_col = max(col_index(c) for c in cols)
     values = lark.read_range(token, f"{sh['sheet_id']}!A1:{col_letter(last_col)}{nrows}")
 
@@ -135,14 +142,18 @@ def read_sheet(lark: LarkAPI, token: str, sconf: Dict[str, Any], header_rows: in
         if host is None:
             log.warning("[%s] 第 %d 行 “%s” 不是合法域名，跳过", sconf["name"], idx, raw)
         extras = [(titles[c], v) for c in sconf["notify_columns"] if (v := get(r, c))]
-        rows.append(Row(idx, raw, host, extras))
-    log.info("[%s] 读取到 %d 行域名（合法 %d）", sconf["name"], len(rows),
-             sum(1 for x in rows if x.host))
+        prev = get(r, sconf["result_column"])
+        skipped = bool(host and skip_keywords and any(k and k in prev for k in skip_keywords))
+        rows.append(Row(idx, raw, host, extras, prev, skipped))
+    log.info("[%s] 读取到 %d 行域名（合法 %d，上次已判定异常不再检测 %d）", sconf["name"], len(rows),
+             sum(1 for x in rows if x.host), sum(1 for x in rows if x.skipped))
     return SheetData(sconf, sh["sheet_id"], rows)
 
 
 # ======================= 结果文字 =======================
 NOT_RUN = CheckResult(None, "未检测")
+# 结果列包含这些文字即视为“上次已判定异常”（对应默认 result_template 的写法）
+DEFAULT_SKIP_KEYWORDS = ["被墙:被墙", "被墙:疑似被墙", "污染:被污染"]
 
 
 def status_words(wall: Optional[CheckResult], pol: Optional[CheckResult]) -> List[str]:
@@ -167,7 +178,7 @@ def build_notification(cfg, sheets: List[SheetData], res: Dict[str, Dict[str, Ch
         bad, failed = [], []
         seen = set()
         for r in sd.rows:
-            if not r.host:
+            if not r.active:
                 continue
             w = res.get(WALL, {}).get(r.host) if WALL in checks else None
             p = res.get(POLLUTE, {}).get(r.host) if POLLUTE in checks else None
@@ -189,11 +200,18 @@ def build_notification(cfg, sheets: List[SheetData], res: Dict[str, Dict[str, Ch
             lines.append(f"{r.raw} - {'、'.join(words)}")
             if r.extras:
                 lines.append("    " + " | ".join(f"{t}: {v}" for t, v in r.extras))
+        skipped = [r for r in sd.rows if r.skipped]
+        if skipped:
+            if ncfg.get("notify_skipped", False):
+                lines.append(f"之前已判定异常、本轮未检测 {len(skipped)} 个：")
+                lines.extend(f"    {r.raw} ({r.prev})" for r in skipped)
+            else:
+                lines.append(f"（另有 {len(skipped)} 个之前已判定被墙/被污染的域名，本轮未检测）")
         if failed and ncfg.get("notify_failed", True):
             lines.append(f"未取得结果（下轮再测）{len(failed)} 个：")
             lines.extend("    " + x for x in failed)
         lines.append("")
-    n = len({r.host for sd in sheets for r in sd.rows if r.host})
+    n = len({r.host for sd in sheets for r in sd.rows if r.active})
     lines.append(f"本轮检测域名 {n} 个，异常 {total_bad} 行。")
     text = "\n".join(lines)
     return title, [[{"tag": "text", "text": ln}] for ln in lines], text
@@ -268,13 +286,15 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
     now = dt.datetime.now(tz(cfg))
     lark = lark or make_lark(cfg)
     sp = cfg["spreadsheet"]
-    sheets = [read_sheet(lark, sp["token"], s, int(sp.get("header_rows", 1)), int(sp.get("max_rows", 5000)))
+    sk = cfg.get("skip_known_bad") or {}
+    kws = [str(k) for k in (sk.get("keywords") or DEFAULT_SKIP_KEYWORDS)] if sk.get("enabled", True) else None
+    sheets = [read_sheet(lark, sp["token"], s, int(sp.get("header_rows", 1)), int(sp.get("max_rows", 5000)), kws)
               for s in sp["sheets"]]
 
     hosts: List[str] = []
     for sd in sheets:
         for r in sd.rows:
-            if r.host and r.host not in hosts:
+            if r.active and r.host not in hosts:
                 hosts.append(r.host)
     b = cfg["boce"]
     checks = b["checks"]
@@ -286,7 +306,10 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
             print(f"\n== {sd.name} (sheet_id={sd.sheet_id}) 结果写入 {sd.conf['result_column']} 列 ==")
             for r in sd.rows:
                 extra = "  " + " | ".join(f"{t}: {v}" for t, v in r.extras) if r.extras else ""
-                print(f"  第{r.row}行  {r.raw}  ->  {r.host or '【非法域名，跳过】'}{extra}")
+                tag = r.host or '【非法域名，跳过】'
+                if r.skipped:
+                    tag += f"  【上次已异常，不检测：{r.prev}】"
+                print(f"  第{r.row}行  {r.raw}  ->  {tag}{extra}")
         print(f"\n去重后共 {len(hosts)} 个域名，检测 {checks}，预计消耗约 {cost} 波点")
         return ""
 
@@ -317,7 +340,7 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
         for sd in sheets:
             cells = []
             for r in sd.rows:
-                if not r.host:
+                if not r.active:
                     continue
                 w = res.get(WALL, {}).get(r.host, NOT_RUN) if WALL in checks else NOT_RUN
                 p = res.get(POLLUTE, {}).get(r.host, NOT_RUN) if POLLUTE in checks else NOT_RUN
