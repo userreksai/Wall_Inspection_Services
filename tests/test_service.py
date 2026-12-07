@@ -198,10 +198,9 @@ class TestRun(unittest.TestCase):
         self.assertTrue(w22["H2"].startswith("被墙:正常 | 污染:被污染"))
 
         self.assertEqual(len(sent), 1)
-        self.assertIn("【20261115购买】\nbad-wall.com - 被墙\n    原cdn: cdn-x", text)
-        self.assertIn("【20261122购买】\nbad-pol.com - 被污染\n    202611022: d值 | 20261123: e值 | 检测: g值",
-                      text)
-        self.assertIn("bad-wall.com - 被墙", text.split("【20261122购买】")[1])
+        self.assertIn("【20261115购买】异常 1 个\n▌仅被墙  1 个\n    bad-wall.com｜原cdn: cdn-x", text)
+        self.assertIn("【20261122购买】异常 2 个\n▌仅被墙  1 个\n    bad-wall.com\n"
+                      "▌仅被污染  1 个\n    bad-pol.com｜202611022: d值 | 20261123: e值 | 检测: g值", text)
 
     def test_skip_known_bad(self):
         cfg = load_cfg()
@@ -231,14 +230,31 @@ class TestRun(unittest.TestCase):
         self.assertEqual(len({c[1]["host"] for c in sess2.calls if "host" in c[1]}), 1)  # 一批 4 个
         self.assertIn("x.com", sess2.calls[-1][1]["host"])
 
+    def test_grouped_sorted(self):
+        cfg = load_cfg()
+        cdn = "国际-TOFFS"
+        lark = FakeLark({
+            # 被墙+被污染: bad-pol-zz / bad-pol-aa；仅被墙: bad-wall-x；仅被污染: bad-pol-y
+            "20261115购买": [["域名", "原cdn"], ["bad-pol-zz.com", cdn], ["bad-wall-x.com", cdn],
+                           ["bad-pol-aa.com", cdn], ["bad-pol-y.com", cdn]],
+            "20261122购买": [["域名"]],
+        })
+        sess = FakeSession(wall_override={"bad-pol-zz.com": 1, "bad-pol-aa.com": 1})
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            text = main.run_once(cfg, lark=lark, client=boce.BoceClient("k", sleep=lambda s: None, session=sess))
+        self.assertIn("【20261115购买】异常 4 个\n"
+                      "▌被墙+被污染  2 个｜原cdn: 国际-TOFFS\n    bad-pol-aa.com\n    bad-pol-zz.com\n"
+                      "▌仅被墙  1 个\n    bad-wall-x.com｜原cdn: 国际-TOFFS\n"
+                      "▌仅被污染  1 个\n    bad-pol-y.com｜原cdn: 国际-TOFFS\n", text)
+
     def test_empty_shows_kong(self):
         cfg = load_cfg()
         lark = FakeLark({"20261115购买": [["域名"], ["ok.com"]], "20261122购买": [["域名"]]})
         client = boce.BoceClient("k", sleep=lambda s: None, session=FakeSession())
         with mock.patch.object(main, "send_notify", lambda *a: None):
             text = main.run_once(cfg, lark=lark, client=client)
-        self.assertIn("【20261115购买】\n空", text)
-        self.assertIn("【20261122购买】\n空", text)
+        self.assertIn("【20261115购买】空", text)
+        self.assertIn("【20261122购买】空", text)
 
     def test_limit(self):
         cfg = copy.deepcopy(load_cfg())
