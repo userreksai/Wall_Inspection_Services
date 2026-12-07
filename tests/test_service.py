@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import boce  # noqa: E402
 import main  # noqa: E402
 from domains import normalize_domain  # noqa: E402
-from lark_api import cell_text, col_index, col_letter  # noqa: E402
+from lark_api import cell_text, col_index, col_letter, normalize_base_url  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -97,6 +97,12 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(cell_text([{"type": "url", "text": "a.com", "link": "http://a.com"}]), "a.com")
         self.assertEqual(cell_text(20261123.0), "20261123")
         self.assertEqual(cell_text(None), "")
+
+    def test_base_url(self):
+        for u in ["https://open.larksuite.com", "https://open.larksuite.com/", "open.larksuite.com",
+                  "https://open.larksuite.com/open-apis/", "https://abc.larksuite.com/sheets/shtX", ""]:
+            self.assertEqual(normalize_base_url(u), "https://open.larksuite.com", u)
+        self.assertEqual(normalize_base_url("https://xx.feishu.cn/sheets/a"), "https://open.feishu.cn")
 
     def test_normalize(self):
         self.assertEqual(normalize_domain(" https://WWW.Abc.com/x?y=1 "), "www.abc.com")

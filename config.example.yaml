@@ -23,7 +23,9 @@ boce:
 lark:
   app_id: "cli_xxxxxxxxxxxxxxxx"      # 开发者后台 -> 凭证与基础信息
   app_secret: "xxxxxxxxxxxxxxxxxxxxxxxx"
-  base_url: "https://open.larksuite.com"   # Lark 国际版；飞书改为 https://open.feishu.cn
+  # 开放平台地址，只写域名：Lark 国际版 https://open.larksuite.com ；飞书 https://open.feishu.cn
+  # 不要写成表格所在的企业域名(xxx.larksuite.com)或带 /open-apis 路径；写错时程序会自动纠正
+  base_url: "https://open.larksuite.com"
 
 # ---------- 表格 ----------
 spreadsheet:

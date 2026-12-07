@@ -222,8 +222,10 @@ def notify_error(cfg, msg: str) -> None:
 
 def make_lark(cfg) -> LarkAPI:
     lk = cfg["lark"]
-    return LarkAPI(lk.get("app_id", ""), lk.get("app_secret", ""),
-                   lk.get("base_url") or "https://open.larksuite.com")
+    api = LarkAPI(str(lk.get("app_id") or "").strip(), str(lk.get("app_secret") or "").strip(),
+                  lk.get("base_url") or "https://open.larksuite.com")
+    log.info("Lark 接口地址: %s/open-apis/...  app_id=%s", api.base, api.app_id)
+    return api
 
 
 def make_boce(cfg) -> BoceClient:
