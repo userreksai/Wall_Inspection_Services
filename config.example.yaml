@@ -1,0 +1,72 @@
+# ========== 被墙 / 污染检测服务 配置 ==========
+# 复制为 config.yaml 后修改：cp config.example.yaml config.yaml
+# 所有时间均按 schedule.timezone（默认北京时间）。
+
+# ---------- boce.com 拨测 ----------
+boce:
+  key: "xxxxxxxxxxxxxxxx"            # BOCE_KEY：boce.com 用户中心 -> API -> 我的Key
+  base_url: "https://api.boce.com/v3"
+  checks: ["wall", "pollute"]         # wall=被墙检测  pollute=污染检测，可只留一个
+  # ---- 频率控制（请求过快平台不返回结果，但会照样扣波点）----
+  batch_size: 10                      # 每次请求带几个域名（逗号拼接，平台上限按 20 处理）
+  min_interval_seconds: 15            # 两次请求之间至少间隔多少秒（以上一次请求结束时间算），最小 1
+  timeout_seconds: 180                # 单次请求等待返回的最长时间
+  retry_on_network_error: false       # 超时/断网是否重发。默认不重发：请求可能已被受理并扣费
+  no_resource_retries: 1              # 被墙检测返回“暂无资源(3)”时，单独重试这些域名的次数
+  no_resource_retry_delay: 60         # 上面重试前等待的秒数
+  # ---- 额度保护 ----
+  check_balance: true                 # 每轮开始前查询波点，不够本轮消耗就不检测并发通知
+  points_per_domain: 10               # 每个域名每项检测消耗的波点（官网价格：10 波点/域名/次）
+  max_domains_per_run: 1000           # 单轮去重后域名数超过此值则拒绝检测（防止表格误粘贴大量数据）
+
+# ---------- Lark 应用机器人 ----------
+lark:
+  app_id: "cli_xxxxxxxxxxxxxxxx"      # 开发者后台 -> 凭证与基础信息
+  app_secret: "xxxxxxxxxxxxxxxxxxxxxxxx"
+  base_url: "https://open.larksuite.com"   # Lark 国际版；飞书改为 https://open.feishu.cn
+
+# ---------- 表格 ----------
+spreadsheet:
+  # 表格链接 https://xxx.larksuite.com/sheets/<token> 中 /sheets/ 后面的部分
+  # 知识库(wiki)里的表格需要用表格本身的 token，见 README
+  token: "shtxxxxxxxxxxxxxxxx"
+  header_rows: 1                      # 表头行数，从下一行开始读数据
+  max_rows: 5000                      # 每个工作表最多读多少行
+  sheets:
+    - name: "20261115购买"            # 工作表名称（标签页名字，忽略空格）
+      domain_column: "A"              # 域名列
+      result_column: "G"              # 检测结果回写列
+      notify_columns: ["B"]           # 通知时一并带出的列（有内容才显示），列名取第 1 行表头
+    - name: "20261122购买"
+      domain_column: "A"
+      result_column: "H"
+      notify_columns: ["D", "E", "F", "G"]
+
+# 回写到结果列的文字。可用变量：{wall} {pollute} {time}
+# {wall}: 正常 / 被墙 / 疑似被墙 / 暂无资源 / 域名格式错误 / 检测超时 / 请求失败 ...
+# {pollute}: 正常 / 被污染 / 未注册 / 检测超时 / 请求失败 ...
+result_template: "被墙:{wall} | 污染:{pollute} | {time}"
+write_back: true                      # false = 只通知不回写表格
+
+# ---------- 检测频率 / 时间 ----------
+schedule:
+  timezone: "Asia/Shanghai"
+  times: ["09:00", "21:00"]           # 每天几点检测（可多个）
+  weekdays: [1, 2, 3, 4, 5, 6, 7]     # 哪些天检测，1=周一 … 7=周日
+  interval_minutes: 0                 # >0 时改为每隔 N 分钟检测一次（忽略 times/weekdays），建议不小于 60
+  run_on_start: false                 # 服务启动时是否立即检测一次
+
+# ---------- 通知 ----------
+notify:
+  # 方式一：群自定义机器人 webhook（群设置 -> 群机器人 -> 添加自定义机器人）
+  webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/xxxxxxxx"
+  webhook_secret: ""                  # 自定义机器人开启了“签名校验”时填写
+  # 方式二：由上面的应用机器人直接发到群（机器人需在群里），填 oc_ 开头的 chat_id；不用则留空
+  # 获取方法：python main.py --list-chats
+  chat_id: ""
+  title: "被墙/污染检测结果"
+  notify_failed: true                 # 是否在通知里列出本轮没拿到结果的域名（超时、平台错误）
+  empty_text: "空"                    # 工作表没有被墙/被污染域名时显示的文字
+
+log_file: "wall_inspection.log"
+lock_file: "wall_inspection.lock"     # 防止定时任务与手动执行同时跑，重复扣费

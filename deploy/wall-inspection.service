@@ -1,0 +1,22 @@
+[Unit]
+Description=Lark 表格域名 被墙/污染 检测服务 (boce.com)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=wallcheck
+Group=wallcheck
+WorkingDirectory=/opt/wall_inspection_services
+ExecStart=/opt/wall_inspection_services/venv/bin/python -u /opt/wall_inspection_services/main.py -c /opt/wall_inspection_services/config.yaml
+Restart=on-failure
+RestartSec=60
+Environment=PYTHONUNBUFFERED=1
+# 也可以把 BOCE_KEY 放到环境文件里，优先级高于 config.yaml：
+# EnvironmentFile=-/etc/default/wall-inspection
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
