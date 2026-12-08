@@ -266,6 +266,32 @@ class TestRun(unittest.TestCase):
             main.run_once(cfg, lark=lark, client=client, notify=False)
         self.assertEqual(sess.calls, [])
 
+    def test_error_notify_routing(self):
+        cfg = load_cfg()
+        sent = []
+        fake = lambda cfg, lk, target, title, lines: sent.append((target.get("webhook_url"), title, lines)) or True  # noqa: E731
+        lark = FakeLark({"20261115购买": [["域名"], ["a.com"], ["b.com"]], "20261122购买": [["域名"]]})
+        cfg["boce"]["max_domains_per_run"] = 1
+        cfg["notify"]["webhook_url"] = "https://main-hook"
+        cfg["lock_file"] = os.path.join(ROOT, "tests", "_test.lock")
+        self.addCleanup(lambda: os.path.exists(cfg["lock_file"]) and os.remove(cfg["lock_file"]))
+        with mock.patch.object(main, "_send_to", fake), mock.patch.object(main, "make_lark", lambda c: lark):
+            # 未配置异常群 -> 回落到结果通知群
+            main.safe_run(cfg)
+            self.assertEqual(sent[-1][0], "https://main-hook")
+            body = "\n".join(l[0]["text"] for l in sent[-1][2])
+            self.assertIn("max_domains_per_run", body)
+            self.assertIn("阶段：检测前安全检查（域名数上限）", body)
+            # 配置了异常群 -> 发到异常群
+            cfg["notify"]["error"] = {"webhook_url": "https://err-hook"}
+            main.safe_run(cfg)
+            self.assertEqual(sent[-1][0], "https://err-hook")
+            # 不配置且关闭回落 -> 不发
+            cfg["notify"]["error"] = {"fallback_to_main": False}
+            n = len(sent)
+            main.safe_run(cfg)
+            self.assertEqual(len(sent), n)
+
     def test_next_run(self):
         cfg = load_cfg()
         z = main.tz(cfg)
