@@ -292,6 +292,31 @@ class TestRun(unittest.TestCase):
             main.safe_run(cfg)
             self.assertEqual(len(sent), n)
 
+    def test_send_results_off(self):
+        cfg = load_cfg()
+        cfg["notify"]["send_results"] = False
+        lark = FakeLark({"20261115购买": [["域名"], ["bad-wall.com"]], "20261122购买": [["域名"]]})
+        sent = []
+        with mock.patch.object(main, "send_notify", lambda *a: sent.append(a)):
+            main.run_once(cfg, lark=lark, client=boce.BoceClient("k", sleep=lambda s: None, session=FakeSession()))
+        self.assertEqual(sent, [])
+        self.assertIn("G2", dict(lark.writes["id_20261115购买"]))   # 照常回写
+
+    def test_no_notify_still_sends_error(self):
+        cfg = load_cfg()
+        cfg["boce"]["max_domains_per_run"] = 0
+        cfg["notify"]["error"] = {"webhook_url": "https://err-hook"}
+        cfg["lock_file"] = os.path.join(ROOT, "tests", "_test2.lock")
+        self.addCleanup(lambda: os.path.exists(cfg["lock_file"]) and os.remove(cfg["lock_file"]))
+        lark = FakeLark({"20261115购买": [["域名"], ["a.com"]], "20261122购买": [["域名"]]})
+        sent = []
+        fake = lambda cfg, lk, target, title, lines: sent.append(target.get("webhook_url")) or True  # noqa: E731
+        with mock.patch.object(main, "_send_to", fake), mock.patch.object(main, "make_lark", lambda c: lark):
+            main.safe_run(cfg, notify=False)                       # --no-notify
+            self.assertEqual(sent, ["https://err-hook"])
+            main.safe_run(cfg, error_notify=False, notify=False)   # --silent
+            self.assertEqual(sent, ["https://err-hook"])
+
     def test_next_run(self):
         cfg = load_cfg()
         z = main.tz(cfg)
