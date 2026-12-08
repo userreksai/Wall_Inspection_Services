@@ -416,24 +416,28 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
     _stage("发送结果通知")
     title, lines, text = build_notification(cfg, sheets, res, now)
     log.info("通知内容：\n%s\n%s", title, text)
-    if notify:
+    if notify and cfg["notify"].get("send_results", True):
         send_notify(cfg, lark, title, lines)
-        log.info("通知已发送")
+        log.info("结果通知已发送")
+    else:
+        log.info("结果通知未发送（--no-notify 或 notify.send_results=false），内容见上方日志")
     log.info("本轮完成，boce 请求 %d 次", client.calls)
     return text
 
 
-def safe_run(cfg, **kw) -> None:
+def safe_run(cfg, error_notify: bool = True, **kw) -> None:
+    """error_notify=False 时出错也不发异常通知（--silent）；--no-notify 只关闭结果通知，异常照发。"""
+    send_err = error_notify and not kw.get("dry_run")
     try:
         with FileLock(resolve_path(cfg.get("lock_file") or "wall_inspection.lock")):
             run_once(cfg, **kw)
     except RuntimeError as e:  # 含 BoceFatal / LarkError / 锁冲突
         log.error("%s", e)
-        if kw.get("notify", True) and not kw.get("dry_run"):
+        if send_err:
             notify_error(cfg, str(e), STAGE["name"])
     except Exception as e:  # noqa: BLE001
         log.exception("检测出错")
-        if kw.get("notify", True) and not kw.get("dry_run"):
+        if send_err:
             notify_error(cfg, f"{type(e).__name__}: {e}", STAGE["name"])
 
 
@@ -478,10 +482,12 @@ def main() -> None:
     ap.add_argument("--once", action="store_true", help="立即检测一轮后退出")
     ap.add_argument("--dry-run", action="store_true", help="只读表格，不调用 boce、不回写、不通知")
     ap.add_argument("--no-write", action="store_true", help="不回写表格")
-    ap.add_argument("--no-notify", action="store_true", help="不发送通知")
+    ap.add_argument("--no-notify", action="store_true", help="不发送结果通知（出错时仍发异常通知）")
+    ap.add_argument("--silent", action="store_true", help="结果通知和异常通知都不发")
     ap.add_argument("--balance", action="store_true", help="查询 boce 波点余额")
     ap.add_argument("--list-chats", action="store_true", help="列出机器人所在的群")
-    ap.add_argument("--test-notify", action="store_true", help="发送测试通知")
+    ap.add_argument("--test-notify", action="store_true", help="发送测试通知（结果群 + 异常群）")
+    ap.add_argument("--test-error-notify", action="store_true", help="只向异常通知群发送一条测试消息")
     a = ap.parse_args()
 
     cfg = load_config(a.config)
@@ -507,8 +513,18 @@ def main() -> None:
         else:
             print("未配置异常通知群，且 fallback_to_main=false，异常不会推送")
         return
+    if a.test_error_notify:
+        target, where = error_target(cfg)
+        if not target:
+            print("未配置异常通知群（notify.error），且 fallback_to_main=false，没有可发送的地方")
+            return
+        _send_to(cfg, None, target, "被墙/污染检测 异常群测试",
+                 [[{"tag": "text", "text": "异常通知群配置正常 ✅（这是测试消息，不是真实异常）"}]])
+        print(f"已发送到{where}")
+        return
     if a.dry_run or a.once:
-        safe_run(cfg, dry_run=a.dry_run, write=not a.no_write, notify=not a.no_notify)
+        safe_run(cfg, error_notify=not a.silent, dry_run=a.dry_run, write=not a.no_write,
+                 notify=not (a.no_notify or a.silent))
         return
     log.info("服务启动，配置文件 %s", a.config)
     serve(cfg)

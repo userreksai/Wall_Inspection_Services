@@ -127,7 +127,15 @@ cp config.example.yaml config.yaml
   - `notify.webhook_url`（+ `webhook_secret`）：群设置 → 群机器人 → 添加**自定义机器人** 得到的地址；
   - `notify.chat_id`：由应用机器人直接发到群，机器人要先拉进群，运行 `python main.py --list-chats` 查 `oc_` 开头的 ID。
 - 异常通知群（可选）`notify.error`：程序出错时单独发到这个群，填法同上（`webhook_url` / `webhook_secret` / `chat_id`）。
-  不配置时，`fallback_to_main: true`（默认）会把异常发到结果通知群，与旧版一致。`--test-notify` 会同时测试两个群。
+  不配置时，`fallback_to_main: true`（默认）会把异常发到结果通知群，与旧版一致。`--test-notify` 会同时测试两个群，`--test-error-notify` 只测试异常群。
+- 只要异常通知、不要结果通知：`notify.send_results: false`（结果只写日志和表格，出错照样发异常群）。
+
+| 命令参数 | 结果通知 | 异常通知 |
+|---|---|---|
+| （默认） | 发 | 发 |
+| `--no-notify` | 不发 | 发 |
+| `--silent` | 不发 | 不发 |
+| `--dry-run` | 不发 | 不发 |
 
   ```yaml
   notify:

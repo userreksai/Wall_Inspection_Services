@@ -74,6 +74,7 @@ notify:
   # 获取方法：python main.py --list-chats
   chat_id: ""
   title: "被墙/污染检测结果"
+  send_results: true                  # false = 不发检测结果通知（只写日志），出错时的异常通知照常发送
   notify_skipped: false               # true = 通知里逐个列出“之前已异常、本轮未检测”的域名；false 只显示数量
   notify_failed: true                 # 是否在通知里列出本轮没拿到结果的域名（超时、平台错误）
   empty_text: "空"                    # 工作表没有被墙/被污染域名时显示的文字
