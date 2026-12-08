@@ -127,7 +127,8 @@ cp config.example.yaml config.yaml
   - `notify.webhook_url`（+ `webhook_secret`）：群设置 → 群机器人 → 添加**自定义机器人** 得到的地址；
   - `notify.chat_id`：由应用机器人直接发到群，机器人要先拉进群，运行 `python main.py --list-chats` 查 `oc_` 开头的 ID。
 - 异常通知群（可选）`notify.error`：程序出错时单独发到这个群，填法同上（`webhook_url` / `webhook_secret` / `chat_id`）。
-  不配置时，`fallback_to_main: true`（默认）会把异常发到结果通知群，与旧版一致。`--test-notify` 会同时测试两个群，`--test-error-notify` 只测试异常群。
+  **结果通知群只发检测结果，测试消息和异常都不会发到结果群**；不配置异常群时，异常只写日志。
+  `--test-notify` 只往异常群发测试消息；需要验证结果群时用 `--test-result-notify`。
 - 只要异常通知、不要结果通知：`notify.send_results: false`（结果只写日志和表格，出错照样发异常群）。
 
 | 命令参数 | 结果通知 | 异常通知 |
@@ -144,7 +145,6 @@ cp config.example.yaml config.yaml
       webhook_secret: ""
       chat_id: ""
       title: "⚠️ 被墙/污染检测异常"
-      fallback_to_main: true
   ```
 
 检测时间 / 频率：
@@ -180,7 +180,7 @@ PY="sudo -u wallcheck ./venv/bin/python main.py"
 
 $PY --dry-run        # 只读表格：列出每个工作表读到的域名、通知列内容、预计消耗波点。不花钱
 $PY --balance        # 校验 BOCE_KEY，查看剩余波点
-$PY --test-notify    # 群里应收到一条测试通知
+$PY --test-notify    # 异常通知群应收到一条测试消息（不会发到结果群）
 $PY --once           # 真实检测一轮：调用 boce、回写表格、发通知（会消耗波点）
 ```
 

@@ -257,19 +257,17 @@ def send_notify(cfg, lark: Optional[LarkAPI], title: str, lines: List[List[Dict[
 
 
 def error_target(cfg) -> Tuple[Optional[Dict[str, Any]], str]:
-    """异常通知发到哪里：优先 notify.error；没配置时按 fallback_to_main 决定是否发到结果通知群。"""
+    """异常通知只发到 notify.error 配置的异常群；结果通知群只发检测结果，绝不发异常。"""
     err = cfg["notify"].get("error") or {}
     if _configured(err):
         return err, "异常通知群"
-    if err.get("fallback_to_main", True) and _configured(cfg["notify"]):
-        return cfg["notify"], "结果通知群"
     return None, ""
 
 
 def notify_error(cfg, msg: str, stage: str = "") -> None:
     target, where = error_target(cfg)
     if not target:
-        log.warning("未配置异常通知群，异常未推送：%s", msg)
+        log.warning("未配置异常通知群 notify.error，异常只写日志未推送：%s", msg)
         return
     err = cfg["notify"].get("error") or {}
     now = dt.datetime.now(tz(cfg))
@@ -486,8 +484,10 @@ def main() -> None:
     ap.add_argument("--silent", action="store_true", help="结果通知和异常通知都不发")
     ap.add_argument("--balance", action="store_true", help="查询 boce 波点余额")
     ap.add_argument("--list-chats", action="store_true", help="列出机器人所在的群")
-    ap.add_argument("--test-notify", action="store_true", help="发送测试通知（结果群 + 异常群）")
-    ap.add_argument("--test-error-notify", action="store_true", help="只向异常通知群发送一条测试消息")
+    ap.add_argument("--test-notify", "--test-error-notify", dest="test_notify", action="store_true",
+                    help="向异常通知群发送一条测试消息（不会发到结果通知群）")
+    ap.add_argument("--test-result-notify", action="store_true",
+                    help="向结果通知群发送一条测试消息（仅在需要验证结果群时使用）")
     a = ap.parse_args()
 
     cfg = load_config(a.config)
@@ -500,23 +500,14 @@ def main() -> None:
         for c in make_lark(cfg).list_my_chats():
             print(c.get("chat_id"), c.get("name"))
         return
-    if a.test_notify:
+    if a.test_result_notify:
         send_notify(cfg, None, "被墙/污染检测 测试通知", [[{"tag": "text", "text": "结果通知群配置正常 ✅"}]])
         print("结果通知群：已发送")
-        target, where = error_target(cfg)
-        if target is cfg["notify"]:
-            print("未配置 notify.error，异常会发到结果通知群")
-        elif target:
-            _send_to(cfg, None, target, "被墙/污染检测 测试通知",
-                     [[{"tag": "text", "text": "异常通知群配置正常 ✅"}]])
-            print("异常通知群：已发送")
-        else:
-            print("未配置异常通知群，且 fallback_to_main=false，异常不会推送")
         return
-    if a.test_error_notify:
+    if a.test_notify:
         target, where = error_target(cfg)
         if not target:
-            print("未配置异常通知群（notify.error），且 fallback_to_main=false，没有可发送的地方")
+            print("未配置异常通知群 notify.error（webhook_url 或 chat_id），未发送")
             return
         _send_to(cfg, None, target, "被墙/污染检测 异常群测试",
                  [[{"tag": "text", "text": "异常通知群配置正常 ✅（这是测试消息，不是真实异常）"}]])
