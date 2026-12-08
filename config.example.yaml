@@ -77,6 +77,16 @@ notify:
   notify_skipped: false               # true = 通知里逐个列出“之前已异常、本轮未检测”的域名；false 只显示数量
   notify_failed: true                 # 是否在通知里列出本轮没拿到结果的域名（超时、平台错误）
   empty_text: "空"                    # 工作表没有被墙/被污染域名时显示的文字
+  # ---- 异常通知群（可选）----
+  # 程序出错时（BOCE_KEY 错误、波点不足、IP 未加白名单、Lark 读写表格失败、域名数超上限、检测中断等）
+  # 单独发到这个群。webhook_url / chat_id 填一个或都填，写法同上。
+  # 不配置时：fallback_to_main=true 则异常仍发到上面的结果通知群（与旧版行为一致）
+  error:
+    webhook_url: ""
+    webhook_secret: ""
+    chat_id: ""
+    title: "⚠️ 被墙/污染检测异常"
+    fallback_to_main: true
 
 log_file: "wall_inspection.log"
 lock_file: "wall_inspection.lock"     # 防止定时任务与手动执行同时跑，重复扣费

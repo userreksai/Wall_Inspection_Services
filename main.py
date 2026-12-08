@@ -19,6 +19,7 @@ import datetime as dt
 import logging
 import logging.handlers
 import os
+import socket
 import sys
 import time
 from dataclasses import dataclass, field
@@ -231,23 +232,56 @@ def build_notification(cfg, sheets: List[SheetData], res: Dict[str, Dict[str, Ch
     return title, [[{"tag": "text", "text": ln}] for ln in lines], text
 
 
-def send_notify(cfg, lark: Optional[LarkAPI], title: str, lines: List[List[Dict[str, Any]]]) -> None:
-    n = cfg["notify"]
+def _configured(target: Dict[str, Any]) -> bool:
+    url = target.get("webhook_url") or ""
+    return bool((url and "xxxxxxxx" not in url) or target.get("chat_id"))
+
+
+def _send_to(cfg, lark: Optional[LarkAPI], target: Dict[str, Any], title: str,
+             lines: List[List[Dict[str, Any]]]) -> bool:
     sent = False
-    url = n.get("webhook_url") or ""
+    url = target.get("webhook_url") or ""
     if url and "xxxxxxxx" not in url:
-        send_webhook(url, title, lines, n.get("webhook_secret") or "")
+        send_webhook(url, title, lines, target.get("webhook_secret") or "")
         sent = True
-    if n.get("chat_id"):
-        (lark or make_lark(cfg)).send_post(n["chat_id"], title, lines)
+    if target.get("chat_id"):
+        (lark or make_lark(cfg)).send_post(target["chat_id"], title, lines)
         sent = True
-    if not sent:
+    return sent
+
+
+def send_notify(cfg, lark: Optional[LarkAPI], title: str, lines: List[List[Dict[str, Any]]]) -> None:
+    """检测结果 -> 结果通知群（notify.webhook_url / notify.chat_id）"""
+    if not _send_to(cfg, lark, cfg["notify"], title, lines):
         log.warning("notify.webhook_url 和 notify.chat_id 都没配置，未发送通知")
 
 
-def notify_error(cfg, msg: str) -> None:
+def error_target(cfg) -> Tuple[Optional[Dict[str, Any]], str]:
+    """异常通知发到哪里：优先 notify.error；没配置时按 fallback_to_main 决定是否发到结果通知群。"""
+    err = cfg["notify"].get("error") or {}
+    if _configured(err):
+        return err, "异常通知群"
+    if err.get("fallback_to_main", True) and _configured(cfg["notify"]):
+        return cfg["notify"], "结果通知群"
+    return None, ""
+
+
+def notify_error(cfg, msg: str, stage: str = "") -> None:
+    target, where = error_target(cfg)
+    if not target:
+        log.warning("未配置异常通知群，异常未推送：%s", msg)
+        return
+    err = cfg["notify"].get("error") or {}
+    now = dt.datetime.now(tz(cfg))
+    title = f"{err.get('title') or '⚠️ 被墙/污染检测异常'} {now:%Y-%m-%d %H:%M}"
+    text = [f"时间：{now:%Y-%m-%d %H:%M:%S}", f"主机：{socket.gethostname()}"]
+    if stage:
+        text.append(f"阶段：{stage}")
+    text.append(f"错误：{msg}")
+    text.append("处理：查看日志 sudo journalctl -u wall-inspection -n 200")
     try:
-        send_notify(cfg, None, "被墙/污染检测异常", [[{"tag": "text", "text": msg}]])
+        _send_to(cfg, None, target, title, [[{"tag": "text", "text": t}] for t in text])
+        log.info("异常已推送到%s", where)
     except Exception:  # noqa: BLE001
         log.exception("发送异常通知失败")
 
@@ -295,8 +329,16 @@ class FileLock:
         self.f.close()
 
 
+STAGE = {"name": ""}
+
+
+def _stage(name: str) -> None:
+    STAGE["name"] = name
+
+
 def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True,
              lark: Optional[LarkAPI] = None, client: Optional[BoceClient] = None) -> str:
+    _stage("读取 Lark 表格")
     now = dt.datetime.now(tz(cfg))
     lark = lark or make_lark(cfg)
     sp = cfg["spreadsheet"]
@@ -327,12 +369,14 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
         print(f"\n去重后共 {len(hosts)} 个域名，检测 {checks}，预计消耗约 {cost} 波点")
         return ""
 
+    _stage("检测前安全检查（域名数上限）")
     limit = int(b.get("max_domains_per_run", 1000))
     if len(hosts) > limit:
         raise BoceFatal(f"本轮域名 {len(hosts)} 个，超过 max_domains_per_run={limit}，为防止误扣费已取消检测")
     if not hosts:
         log.info("没有需要检测的域名")
 
+    _stage("查询 boce 波点余额")
     client = client or make_boce(cfg)
     if hosts and b.get("check_balance", True):
         bal = client.balance()
@@ -345,11 +389,13 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
     for kind in checks:
         if not hosts:
             break
+        _stage(f"boce {boce.KIND_NAME[kind]}")
         log.info("开始%s，共 %d 个域名", boce.KIND_NAME[kind], len(hosts))
         res[kind] = client.check(kind, hosts, progress=lambda d, t, k=kind: log.info(
             "%s进度 %d/%d", boce.KIND_NAME[k], d, t))
 
     stamp = f"{now:%Y-%m-%d %H:%M}"
+    _stage("回写检测结果到表格")
     if write and cfg.get("write_back", True):
         for sd in sheets:
             cells = []
@@ -367,6 +413,7 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
                 lark.write_cells(sp["token"], sd.sheet_id, cells)
                 log.info("[%s] 已回写 %d 个单元格到 %s 列", sd.name, len(cells), sd.conf["result_column"])
 
+    _stage("发送结果通知")
     title, lines, text = build_notification(cfg, sheets, res, now)
     log.info("通知内容：\n%s\n%s", title, text)
     if notify:
@@ -383,11 +430,11 @@ def safe_run(cfg, **kw) -> None:
     except RuntimeError as e:  # 含 BoceFatal / LarkError / 锁冲突
         log.error("%s", e)
         if kw.get("notify", True) and not kw.get("dry_run"):
-            notify_error(cfg, str(e))
+            notify_error(cfg, str(e), STAGE["name"])
     except Exception as e:  # noqa: BLE001
         log.exception("检测出错")
         if kw.get("notify", True) and not kw.get("dry_run"):
-            notify_error(cfg, f"{type(e).__name__}: {e}")
+            notify_error(cfg, f"{type(e).__name__}: {e}", STAGE["name"])
 
 
 # ======================= 调度 =======================
@@ -448,8 +495,17 @@ def main() -> None:
             print(c.get("chat_id"), c.get("name"))
         return
     if a.test_notify:
-        send_notify(cfg, None, "被墙/污染检测 测试通知", [[{"tag": "text", "text": "通知配置正常 ✅"}]])
-        print("已发送")
+        send_notify(cfg, None, "被墙/污染检测 测试通知", [[{"tag": "text", "text": "结果通知群配置正常 ✅"}]])
+        print("结果通知群：已发送")
+        target, where = error_target(cfg)
+        if target is cfg["notify"]:
+            print("未配置 notify.error，异常会发到结果通知群")
+        elif target:
+            _send_to(cfg, None, target, "被墙/污染检测 测试通知",
+                     [[{"tag": "text", "text": "异常通知群配置正常 ✅"}]])
+            print("异常通知群：已发送")
+        else:
+            print("未配置异常通知群，且 fallback_to_main=false，异常不会推送")
         return
     if a.dry_run or a.once:
         safe_run(cfg, dry_run=a.dry_run, write=not a.no_write, notify=not a.no_notify)

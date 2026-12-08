@@ -126,6 +126,18 @@ cp config.example.yaml config.yaml
 - 通知（二选一或都填）：
   - `notify.webhook_url`（+ `webhook_secret`）：群设置 → 群机器人 → 添加**自定义机器人** 得到的地址；
   - `notify.chat_id`：由应用机器人直接发到群，机器人要先拉进群，运行 `python main.py --list-chats` 查 `oc_` 开头的 ID。
+- 异常通知群（可选）`notify.error`：程序出错时单独发到这个群，填法同上（`webhook_url` / `webhook_secret` / `chat_id`）。
+  不配置时，`fallback_to_main: true`（默认）会把异常发到结果通知群，与旧版一致。`--test-notify` 会同时测试两个群。
+
+  ```yaml
+  notify:
+    error:
+      webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/yyyyyyyy"
+      webhook_secret: ""
+      chat_id: ""
+      title: "⚠️ 被墙/污染检测异常"
+      fallback_to_main: true
+  ```
 
 检测时间 / 频率：
 
@@ -189,7 +201,9 @@ tail -f /opt/wall_inspection_services/wall_inspection.log
 - 从第 `header_rows + 1` 行（默认第 2 行）开始读，域名列为空的行跳过；不是合法域名的单元格（如“备注”、IP）跳过且不回写。
 - 单元格里的 `https://www.abc.com/path` 会按 `www.abc.com` 检测；通知里显示单元格原文。
 - 只写结果列中**有域名的那几行**，每个单元格单独写入，不会影响其它列和其它行。
-- 读表、检测、回写任何一步出错，都会发一条“被墙/污染检测异常”通知并写日志，下一个检测时间照常运行。
+- 读表、检测、回写任何一步出错，都会发一条异常通知（有 `notify.error` 时发到异常群），内容包括时间、主机、出错阶段和错误信息，并写日志，下一个检测时间照常运行。
+  会触发异常通知的情况：BOCE_KEY 错误、波点不足、IP 未加白名单等 boce 平台错误，Lark token / 读表 / 回写失败，工作表找不到，域名数超过上限，同时有另一个检测在运行，以及其它程序错误。
+  单个域名超时等“没拿到结果”不算异常，仍列在结果通知的“未取得结果”里。
 
 ## 测试
 
