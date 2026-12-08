@@ -276,21 +276,17 @@ class TestRun(unittest.TestCase):
         cfg["lock_file"] = os.path.join(ROOT, "tests", "_test.lock")
         self.addCleanup(lambda: os.path.exists(cfg["lock_file"]) and os.remove(cfg["lock_file"]))
         with mock.patch.object(main, "_send_to", fake), mock.patch.object(main, "make_lark", lambda c: lark):
-            # 未配置异常群 -> 回落到结果通知群
+            # 未配置异常群 -> 不发到任何群（绝不发到结果群），即使旧配置写了 fallback_to_main: true
+            cfg["notify"]["error"] = {"webhook_url": "", "fallback_to_main": True}
             main.safe_run(cfg)
-            self.assertEqual(sent[-1][0], "https://main-hook")
+            self.assertEqual(sent, [])
+            # 配置了异常群 -> 只发到异常群
+            cfg["notify"]["error"] = {"webhook_url": "https://err-hook"}
+            main.safe_run(cfg)
+            self.assertEqual([x[0] for x in sent], ["https://err-hook"])
             body = "\n".join(l[0]["text"] for l in sent[-1][2])
             self.assertIn("max_domains_per_run", body)
             self.assertIn("阶段：检测前安全检查（域名数上限）", body)
-            # 配置了异常群 -> 发到异常群
-            cfg["notify"]["error"] = {"webhook_url": "https://err-hook"}
-            main.safe_run(cfg)
-            self.assertEqual(sent[-1][0], "https://err-hook")
-            # 不配置且关闭回落 -> 不发
-            cfg["notify"]["error"] = {"fallback_to_main": False}
-            n = len(sent)
-            main.safe_run(cfg)
-            self.assertEqual(len(sent), n)
 
     def test_send_results_off(self):
         cfg = load_cfg()

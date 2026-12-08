@@ -81,13 +81,12 @@ notify:
   # ---- 异常通知群（可选）----
   # 程序出错时（BOCE_KEY 错误、波点不足、IP 未加白名单、Lark 读写表格失败、域名数超上限、检测中断等）
   # 单独发到这个群。webhook_url / chat_id 填一个或都填，写法同上。
-  # 不配置时：fallback_to_main=true 则异常仍发到上面的结果通知群（与旧版行为一致）
+  # 结果通知群只发检测结果，异常只发到这里；不配置则异常只写日志，不推送到任何群
   error:
     webhook_url: ""
     webhook_secret: ""
     chat_id: ""
     title: "⚠️ 被墙/污染检测异常"
-    fallback_to_main: true
 
 log_file: "wall_inspection.log"
 lock_file: "wall_inspection.lock"     # 防止定时任务与手动执行同时跑，重复扣费
