@@ -7,11 +7,15 @@ boce:
   key: "xxxxxxxxxxxxxxxx"            # BOCE_KEY：boce.com 用户中心 -> API -> 我的Key
   base_url: "https://api.boce.com/v3"
   checks: ["wall", "pollute"]         # wall=被墙检测  pollute=污染检测，可只留一个
-  # ---- 频率控制（请求过快平台不返回结果，但会照样扣波点）----
+  # ---- 频率控制 ----
+  # 所有请求一个接一个发（串行）：上一个请求拿到返回值后，等 min_interval_seconds 秒就发下一批。
+  # 只有拿不到结果的域名才会等待后单独重试（见 no_result_* / no_resource_*）。
   batch_size: 10                      # 每次请求带几个域名（逗号拼接，平台上限按 20 处理）
-  min_interval_seconds: 15            # 两次请求之间至少间隔多少秒（以上一次请求结束时间算），最小 1
+  min_interval_seconds: 1             # 两次请求之间间隔多少秒（以上一次请求结束时间算），0 = 拿到返回值立刻发下一批
   timeout_seconds: 180                # 单次请求等待返回的最长时间
-  retry_on_network_error: false       # 超时/断网是否重发。默认不重发：请求可能已被受理并扣费
+  no_result_retries: 1                # 平台有返回、但返回里缺某些域名的结果时，等待后单独重试这些域名的次数，0 = 不重试
+  no_result_retry_delay: 30           # 上面重试前等待的秒数
+  retry_on_network_error: false       # 超时/断网的域名是否也按上面两项等待后重试。默认不重试：请求可能已被受理并扣费
   no_resource_retries: 1              # 被墙检测返回“暂无资源(3)”时，单独重试这些域名的次数
   no_resource_retry_delay: 60         # 上面重试前等待的秒数
   # ---- 额度保护 ----
@@ -108,6 +112,14 @@ notify:
   # 获取方法：python main.py --list-chats
   chat_id: ""
   title: "被墙/污染检测结果"
+  # 结果通知发送时间：[] = 每轮检测完立即发；["10:00"] = 检测完先暂存，每天 10:00 统一发到结果群
+  # （例如全局 schedule.times 设为 ["04:00"]，这里设 ["10:00"]：凌晨 4 点检测、上午 10 点发群）。
+  # 暂存期间有多轮检测时，到点按检测先后逐条发出；检测到点还没跑完的，跑完后立刻补发。
+  # 暂存内容保存在 pending_file，服务重启不会丢。异常通知不受影响，出错立即发。
+  # 手动 python main.py --once 默认立即发送（加 --queue-notify 则也暂存）；--send-pending 立即发出暂存的通知
+  send_times: []
+  send_weekdays: [1, 2, 3, 4, 5, 6, 7]  # send_times 在哪些天生效，1=周一 … 7=周日
+  pending_file: "pending_notify.json"   # 暂存文件
   send_results: true                  # false = 不发检测结果通知（只写日志），出错时的异常通知照常发送
   notify_skipped: false               # true = 通知里逐个列出“之前已异常、本轮未检测”的域名；false 只显示数量
   notify_failed: true                 # 是否在通知里列出本轮没拿到结果的域名（超时、平台错误）

@@ -10,8 +10,9 @@
 不需要也无法轮询。因此“防止吃额度”的关键是：
   * 所有请求串行，两次请求之间至少间隔 min_interval_seconds 秒；
   * 每次最多 batch_size 个域名；
-  * 超时 / 网络错误时**不自动重发**（请求可能已经被平台受理并扣费），直接标记“检测超时”，等下一轮；
-  * 只有平台明确返回“暂无资源，请重试”(wall 状态 3) 的域名，才在等待后单独重试，次数有上限；
+  * 拿到返回值就立刻发下一批，不额外等待；
+  * 只有拿不到结果的域名（平台返回里缺这个域名 / 被墙检测“暂无资源”(状态 3)）才等待后单独重试，次数有上限；
+  * 超时 / 网络错误默认**不重发**（请求可能已经被平台受理并扣费），retry_on_network_error=true 时按上一条一起等待重试；
   * 波点不足 / 鉴权失败立即停止整轮检测。
 """
 from __future__ import annotations
@@ -91,6 +92,7 @@ class BoceClient:
                  batch_size: int = 10, no_resource_retries: int = 1,
                  no_resource_retry_delay: float = 60,
                  retry_on_network_error: bool = False,
+                 no_result_retries: int = 1, no_result_retry_delay: float = 30,
                  sleep: Callable[[float], None] = time.sleep,
                  session: Optional[requests.Session] = None):
         if not key or key.startswith("xxx"):
@@ -98,11 +100,13 @@ class BoceClient:
         self.key = key
         self.base = base_url.rstrip("/")
         self.timeout = timeout
-        self.min_interval = max(float(min_interval_seconds), 1.0)
+        self.min_interval = max(float(min_interval_seconds), 0.0)
         self.batch_size = max(1, min(int(batch_size), 20))
         self.no_resource_retries = max(0, int(no_resource_retries))
         self.no_resource_retry_delay = float(no_resource_retry_delay)
         self.retry_on_network_error = retry_on_network_error
+        self.no_result_retries = max(0, int(no_result_retries))
+        self.no_result_retry_delay = float(no_result_retry_delay)
         self._sleep = sleep
         self._last = 0.0
         self.s = session or requests.Session()
@@ -136,50 +140,43 @@ class BoceClient:
 
     # ---------- 检测 ----------
     def _call(self, kind: str, hosts: List[str]) -> Dict[str, CheckResult]:
-        """发一次请求。网络错误/超时默认不重发，避免重复扣费。"""
-        attempts = 2 if self.retry_on_network_error else 1
-        last_err = ""
-        for i in range(attempts):
-            self.calls += 1
-            log.info("boce %s 请求 #%d：%d 个域名 %s", kind, self.calls, len(hosts), ",".join(hosts))
-            try:
-                data = self._get(f"task/create/{kind}", {"key": self.key, "host": ",".join(hosts)})
-            except requests.Timeout:
-                last_err = "检测超时"
-                log.warning("boce %s 请求超时(%ss)，不重发以免重复扣费：%s", kind, self.timeout, hosts)
-                continue
-            except requests.RequestException as e:
-                last_err = "请求失败"
-                log.warning("boce %s 请求失败：%s", kind, e)
-                continue
-            code = data.get("error_code")
-            if code == 0:
-                payload = data.get("data")
-                if isinstance(payload, list):  # 兼容文档中写的“数组”格式
-                    merged: Dict[str, int] = {}
-                    for it in payload:
-                        if isinstance(it, dict):
-                            merged.update(it)
-                    payload = merged
-                out = {}
-                for h in hosts:
-                    c = _lookup(payload or {}, h)
-                    out[h] = CheckResult(c, "" if c is not None else "无返回结果")
-                return out
-            msg = data.get("error") or ERROR_CODES.get(code, "")
-            if code in (1, 3):
-                raise BoceFatal(f"boce 返回 error_code={code} {msg}")
-            if code == 2 and len(hosts) > 1:
-                # 参数错误多半是某个域名格式不对，拆开逐个检测，找出是哪个
-                log.warning("boce %s 参数错误，拆分为单个域名重试：%s", kind, msg)
-                out = {}
-                for h in hosts:
-                    out.update(self._call(kind, [h]))
-                return out
-            last_err = f"平台错误({code}{' ' + msg if msg else ''})"
-            log.warning("boce %s 返回 error_code=%s %s", kind, code, msg)
-            break
-        return {h: CheckResult(None, last_err) for h in hosts}
+        """发一次请求。网络错误/超时在这里不重发，是否重试由 check() 统一决定。"""
+        self.calls += 1
+        log.info("boce %s 请求 #%d：%d 个域名 %s", kind, self.calls, len(hosts), ",".join(hosts))
+        try:
+            data = self._get(f"task/create/{kind}", {"key": self.key, "host": ",".join(hosts)})
+        except requests.Timeout:
+            log.warning("boce %s 请求超时(%ss)：%s", kind, self.timeout, hosts)
+            return {h: CheckResult(None, "检测超时") for h in hosts}
+        except requests.RequestException as e:
+            log.warning("boce %s 请求失败：%s", kind, e)
+            return {h: CheckResult(None, "请求失败") for h in hosts}
+        code = data.get("error_code")
+        if code == 0:
+            payload = data.get("data")
+            if isinstance(payload, list):  # 兼容文档中写的“数组”格式
+                merged: Dict[str, int] = {}
+                for it in payload:
+                    if isinstance(it, dict):
+                        merged.update(it)
+                payload = merged
+            out = {}
+            for h in hosts:
+                c = _lookup(payload or {}, h)
+                out[h] = CheckResult(c, "" if c is not None else "无返回结果")
+            return out
+        msg = data.get("error") or ERROR_CODES.get(code, "")
+        if code in (1, 3):
+            raise BoceFatal(f"boce 返回 error_code={code} {msg}")
+        if code == 2 and len(hosts) > 1:
+            # 参数错误多半是某个域名格式不对，拆开逐个检测，找出是哪个
+            log.warning("boce %s 参数错误，拆分为单个域名重试：%s", kind, msg)
+            out = {}
+            for h in hosts:
+                out.update(self._call(kind, [h]))
+            return out
+        log.warning("boce %s 返回 error_code=%s %s", kind, code, msg)
+        return {h: CheckResult(None, f"平台错误({code}{' ' + msg if msg else ''})") for h in hosts}
 
     def check(self, kind: str, hosts: List[str],
               progress: Optional[Callable[[int, int], None]] = None) -> Dict[str, CheckResult]:
@@ -193,13 +190,26 @@ class BoceClient:
 
         # 被墙检测状态 3 = 暂无资源，请重试：等一会儿只重试这些域名
         if kind == WALL:
-            for n in range(self.no_resource_retries):
-                pending = [h for h, r in results.items() if r.code == 3]
-                if not pending:
-                    break
-                log.info("%d 个域名返回“暂无资源”，%ss 后第 %d 次重试", len(pending),
-                         self.no_resource_retry_delay, n + 1)
-                self._sleep(self.no_resource_retry_delay)
-                for i in range(0, len(pending), self.batch_size):
-                    results.update(self._call(kind, pending[i:i + self.batch_size]))
+            self._retry(kind, results, lambda r: r.code == 3, self.no_resource_retries,
+                        self.no_resource_retry_delay, "暂无资源")
+
+        # 拿不到返回值的域名：平台返回里缺这个域名；以及（retry_on_network_error=true 时）超时/请求失败
+        def missing(r: CheckResult) -> bool:
+            if r.code is not None:
+                return False
+            if r.error == "无返回结果":
+                return True
+            return self.retry_on_network_error and r.error in ("检测超时", "请求失败")
+        self._retry(kind, results, missing, self.no_result_retries, self.no_result_retry_delay, "未拿到结果")
         return results
+
+    def _retry(self, kind: str, results: Dict[str, CheckResult], need: Callable[[CheckResult], bool],
+               times: int, delay: float, why: str) -> None:
+        for n in range(times):
+            pending = [h for h, r in results.items() if need(r)]
+            if not pending:
+                return
+            log.info("%s：%d 个域名%s，%ss 后第 %d 次重试", KIND_NAME[kind], len(pending), why, delay, n + 1)
+            self._sleep(delay)
+            for i in range(0, len(pending), self.batch_size):
+                results.update(self._call(kind, pending[i:i + self.batch_size]))
