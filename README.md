@@ -9,8 +9,15 @@ Lark 应用机器人读取表格里的域名 → 调用 [boce.com](https://www.b
 |---|---|---|---|
 | `20261115购买` | A | G | B（原cdn） |
 | `20261122购买` | A | H | D、E、F、G |
+| `VTY` | A | B | 无（单独检测周期：每天 08:00 / 14:00 / 20:00） |
 
-工作表、列、检测时间、频率、通知群都在 `config.yaml` 里改，不需要改代码。
+工作表、列、**每个工作表的检测时间/周期**、通知群、MySQL、周报、邮件都在 `config.yaml` 里改，不需要改代码。
+`config.example.yaml` 里每一项都有中文说明。
+
+此外：
+
+- 每轮检测结果按工作表留存到 MySQL（本服务专用库，每个工作表一张表）；
+- 每周按配置的时间生成 **每周检测报告 PDF**（以天为单位统计），通过邮件发送。
 
 ## 文件
 
@@ -20,6 +27,9 @@ Lark 应用机器人读取表格里的域名 → 调用 [boce.com](https://www.b
 | `boce.py` | boce 接口封装（节流、分批、不重复扣费的重试策略） |
 | `lark_api.py` | Lark 接口：读写表格、群消息、自定义机器人 webhook |
 | `domains.py` | 单元格域名归一化（去掉 http://、路径、端口，中文域名转 punycode） |
+| `storage.py` | MySQL 留存：建库建表、写入每轮结果、周报查询、过期清理 |
+| `report.py` | 周报：按天统计 + 生成 PDF（表格、柱状图、异常域名明细） |
+| `mailer.py` | SMTP 发送周报邮件 |
 | `config.example.yaml` | 配置模板，复制为 `config.yaml` 使用 |
 | `deploy/wall-inspection.service` | systemd 服务 |
 | `deploy/install.sh` | Ubuntu 一键安装脚本 |
@@ -160,6 +170,80 @@ schedule:
 
 新增工作表：在 `spreadsheet.sheets` 里再加一项 `name / domain_column / result_column / notify_columns` 即可。
 
+### 每个工作表单独的检测时间 / 周期
+
+工作表里写 `schedule`，只写要改的项，没写的沿用全局 `schedule`；不写 `schedule` 就完全按全局：
+
+```yaml
+spreadsheet:
+  sheets:
+    - name: "VTY"
+      domain_column: "A"
+      result_column: "B"
+      notify_columns: []
+      schedule:
+        times: ["08:00", "14:00", "20:00"]   # 或 interval_minutes: 240（每 4 小时）
+```
+
+- 同一时刻到点的多个工作表合并为一轮：一起查余额，重复域名只测一次，发一条通知（只包含这几个工作表）。
+- `enabled: false` 可暂停某个工作表；`python main.py --show-schedule` 查看每个工作表下次检测时间。
+- 手动只测某个工作表：`python main.py --once --sheet VTY`（`--dry-run --sheet VTY` 先看读到的域名）。
+
+### MySQL 数据留存
+
+```yaml
+database:
+  enabled: true
+  host: "127.0.0.1"
+  port: 3306
+  user: "root"
+  password: "你的密码"
+  database: "wall_inspection"   # 本服务专用库，不存在时自动创建
+  retention_days: 400
+```
+
+程序只在 `database.database` 这个库里操作（`CREATE DATABASE IF NOT EXISTS`、建表、插入、删除过期行），
+不会 DROP 任何库或表，也不会访问服务器上的其它库。首次可运行 `python main.py --init-db` 建库建表并显示表名。
+
+| 表 | 内容 |
+|---|---|
+| 每个工作表一张，如 `sheet_vty`、`sheet_20261115_xxxxxx` | 每个域名每次检测一行：检测时间/日期、行号、域名、单元格原文、被墙状态码+文字、污染状态码+文字、`is_walled` / `is_suspected` / `is_polluted` / `is_abnormal` / `is_failed`、`source`（checked=实测，carried=之前已异常未复测、沿用表格结果）、回写文字、通知列内容、批次 ID |
+| `sheet_tables` | 工作表名 ↔ 表名 对照 |
+| `check_runs` | 每轮检测：开始/结束时间、工作表、域名数、boce 请求数、预计波点、成功/失败及原因 |
+| `weekly_reports` | 每次周报：统计区间、PDF 路径、收件人、发送结果 |
+
+表名默认由工作表名生成（含中文时加 6 位哈希）；想固定表名在工作表里写 `db_table: "xxx"`。
+数据库出错不会影响检测、回写表格和群通知，只发异常通知。
+
+### 每周检测报告（PDF + 邮件）
+
+```yaml
+report:
+  enabled: true
+  weekday: 1        # 周一
+  time: "09:00"
+  days: 7           # 统计生成当天之前的 7 天，即上周一 ~ 周日
+```
+
+报告内容：
+
+1. 总览：每个工作表本周检测域名数、检测次数、被墙/疑似被墙、被污染、异常域名、本周新增异常；
+2. 每个工作表一页：**每天**检测域名数、检测次数、被墙、疑似被墙、被污染、墙+污染、异常域名、异常率、未取得结果；
+   每日异常柱状图；异常域名明细（最新状态、本周首次发现日期、最近检测时间、是否本周新增、通知列内容）。
+
+统计口径：同一域名一天内多次检测取当天最后一次拿到结果的；之前已判定异常、本轮未复测的域名沿用上次结果计入当天，
+所以“12-14 VTY 被墙 N 个”是当天真实的异常总数。
+
+邮件在 `mail` 段配置（`SMTP_HOST`、`SMTP_PORT`、`SMTP_SECURITY`、`SMTP_USERNAME`、`SMTP_AUTH_CODE`、
+`MAIL_RECIPIENTS`、`MAIL_CC`、`MAIL_SUBJECT`、`MAIL_SENDER_NAME`），PDF 作为附件，正文是每天的文字摘要。
+PDF 同时保存在 `report.output_dir`（默认 `reports/`）。
+
+```bash
+$PY --test-mail                              # 发一封测试邮件
+$PY --report --no-mail                       # 立即生成上一周期的 PDF，不发邮件
+$PY --report --report-start 2026-12-14       # 生成 12-14 ~ 12-20 的周报并发邮件
+```
+
 ## 三、部署到 Ubuntu（systemd）
 
 适用 Ubuntu 20.04 / 22.04 / 24.04，安装到 `/opt/wall_inspection_services`，以系统用户 `wallcheck` 运行。
@@ -181,7 +265,9 @@ PY="sudo -u wallcheck ./venv/bin/python main.py"
 $PY --dry-run        # 只读表格：列出每个工作表读到的域名、通知列内容、预计消耗波点。不花钱
 $PY --balance        # 校验 BOCE_KEY，查看剩余波点
 $PY --test-notify    # 异常通知群应收到一条测试消息（不会发到结果群）
-$PY --once           # 真实检测一轮：调用 boce、回写表格、发通知（会消耗波点）
+$PY --init-db        # 连接 MySQL，创建本服务的库和表
+$PY --show-schedule  # 查看每个工作表、周报的下次运行时间
+$PY --once           # 真实检测一轮：调用 boce、回写表格、写 MySQL、发通知（会消耗波点）
 ```
 
 启动服务：
@@ -219,4 +305,10 @@ tail -f /opt/wall_inspection_services/wall_inspection.log
 python -m unittest discover -s tests
 ```
 
-测试全部离线（模拟 boce 与 Lark），不会产生费用。
+测试全部离线（模拟 boce 与 Lark），不会产生费用。MySQL 集成测试默认跳过，有测试用账号时：
+
+```bash
+WALL_TEST_MYSQL="user:password@127.0.0.1:3306" python -m unittest discover -s tests
+```
+
+它只会创建并在结束时删除 `wall_inspection_unittest` 这个测试库。

@@ -11,11 +11,18 @@
   python main.py --balance       查询 boce 波点余额
   python main.py --list-chats    列出应用机器人所在的群及 chat_id
   python main.py --test-notify   发送一条测试通知
+  python main.py --once --sheet VTY          只检测指定工作表（可重复 --sheet）
+  python main.py --show-schedule             列出每个工作表和周报的下次运行时间
+  python main.py --init-db                   连接 MySQL，创建本服务的库和表
+  python main.py --report [--no-mail]        立即生成上一周期的周报 PDF（默认发送邮件）
+  python main.py --report --report-start 2026-12-14   生成从指定日期开始的周报
+  python main.py --test-mail                 发送一封测试邮件
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import re
 import logging
 import logging.handlers
 import os
@@ -36,6 +43,7 @@ import boce
 from boce import POLLUTE, WALL, BoceClient, BoceFatal, CheckResult
 from domains import normalize_domain
 from lark_api import LarkAPI, LarkError, cell_text, col_index, col_letter, send_webhook
+from storage import Storage, table_name_for
 
 log = logging.getLogger("main")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -45,7 +53,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 def load_config(path: str) -> Dict[str, Any]:
     with open(path, encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
-    for k in ("boce", "lark", "spreadsheet", "schedule", "notify"):
+    for k in ("boce", "lark", "spreadsheet", "schedule", "notify", "database", "report", "mail"):
         if not isinstance(cfg.get(k), dict):
             cfg[k] = {}
     b = cfg["boce"]
@@ -57,13 +65,29 @@ def load_config(path: str) -> Dict[str, Any]:
     sp = cfg["spreadsheet"]
     if not sp.get("sheets"):
         raise SystemExit("spreadsheet.sheets 未配置")
+    names = set()
     for s in sp["sheets"]:
         if not s.get("name") or not s.get("result_column"):
             raise SystemExit(f"spreadsheet.sheets 每项必须有 name 和 result_column: {s}")
+        s["name"] = str(s["name"])
+        if s["name"] in names:
+            raise SystemExit(f"spreadsheet.sheets 中工作表重复: {s['name']}")
+        names.add(s["name"])
         s.setdefault("domain_column", "A")
+        s.setdefault("enabled", True)
         s["notify_columns"] = list(s.get("notify_columns") or [])
         for c in [s["domain_column"], s["result_column"], *s["notify_columns"]]:
             col_index(str(c))  # 校验列名
+        if s.get("schedule") is not None and not isinstance(s["schedule"], dict):
+            raise SystemExit(f"工作表 {s['name']} 的 schedule 必须是一组配置（times / weekdays / interval_minutes）")
+        try:
+            table_name_for(s)
+        except ValueError as e:
+            raise SystemExit(str(e))
+    rcfg = cfg["report"]
+    for n in rcfg.get("sheets") or []:
+        if n not in names:
+            raise SystemExit(f"report.sheets 里的 {n} 不在 spreadsheet.sheets 中")
     cfg.setdefault("result_template", "被墙:{wall} | 污染:{pollute} | {time}")
     cfg.setdefault("write_back", True)
     return cfg
@@ -91,6 +115,27 @@ def tz(cfg) -> ZoneInfo:
     return ZoneInfo(cfg["schedule"].get("timezone") or "Asia/Shanghai")
 
 
+def sheet_token(cfg, sconf: Dict[str, Any]) -> str:
+    """工作表可单独写 token（在另一个表格文件里），不写则用 spreadsheet.token"""
+    return str(sconf.get("token") or cfg["spreadsheet"]["token"])
+
+
+def select_sheets(cfg, names: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """names 为空时返回所有 enabled 的工作表；指定 names 时按名字选（忽略 enabled）。"""
+    all_sheets = cfg["spreadsheet"]["sheets"]
+    if not names:
+        return [s for s in all_sheets if s.get("enabled", True)]
+    norm = lambda x: "".join(str(x).split())  # noqa: E731
+    out = []
+    for n in names:
+        hit = [s for s in all_sheets if norm(s["name"]) == norm(n)]
+        if not hit:
+            raise SystemExit(f"配置里没有工作表 {n}，现有：{', '.join(s['name'] for s in all_sheets)}")
+        if hit[0] not in out:
+            out.append(hit[0])
+    return out
+
+
 # ======================= 读表 =======================
 @dataclass
 class Row:
@@ -112,6 +157,7 @@ class SheetData:
     conf: Dict[str, Any]
     sheet_id: str
     rows: List[Row]
+    token: str = ""
 
     @property
     def name(self) -> str:
@@ -148,7 +194,7 @@ def read_sheet(lark: LarkAPI, token: str, sconf: Dict[str, Any], header_rows: in
         rows.append(Row(idx, raw, host, extras, prev, skipped))
     log.info("[%s] 读取到 %d 行域名（合法 %d，上次已判定异常不再检测 %d）", sconf["name"], len(rows),
              sum(1 for x in rows if x.host), sum(1 for x in rows if x.skipped))
-    return SheetData(sconf, sh["sheet_id"], rows)
+    return SheetData(sconf, sh["sheet_id"], rows, token)
 
 
 # ======================= 结果文字 =======================
@@ -328,22 +374,95 @@ class FileLock:
 
 
 STAGE = {"name": ""}
+CURRENT_RUN: Dict[str, Any] = {"store": None, "id": None, "client": None}
 
 
 def _stage(name: str) -> None:
     STAGE["name"] = name
 
 
+# ======================= MySQL 留存 =======================
+def db_enabled(cfg) -> bool:
+    d = cfg.get("database") or {}
+    return bool(d.get("enabled", False))
+
+
+def make_storage(cfg) -> Optional[Storage]:
+    return Storage(cfg["database"]) if db_enabled(cfg) else None
+
+
+_WALLED = re.compile(r"被墙\s*[:：]\s*被墙")
+_POLLUTED = re.compile(r"污染\s*[:：]\s*被污染")
+
+
+def db_records(cfg, sd: SheetData, res: Dict[str, Dict[str, CheckResult]], now: dt.datetime,
+               results_text: Dict[int, str], run_id: Optional[int]) -> List[Dict[str, Any]]:
+    """把本轮一个工作表的结果转成数据库行：实测的行 source=checked；上次已异常未复测的行 source=carried。"""
+    checks = cfg["boce"]["checks"]
+    out = []
+    base = {"run_id": run_id, "check_time": now.replace(tzinfo=None, microsecond=0), "check_date": now.date()}
+    for r in sd.rows:
+        if not r.host:
+            continue
+        rec = dict(base, sheet_row=r.row, domain=r.host, raw_value=r.raw[:512],
+                   extras=r.extras or None)
+        if r.active:
+            w = res.get(WALL, {}).get(r.host) if WALL in checks else None
+            p = res.get(POLLUTE, {}).get(r.host) if POLLUTE in checks else None
+            walled = bool(w and w.code == 1)
+            suspected = bool(w and w.code == 2)
+            polluted = bool(p and p.is_bad(POLLUTE))
+            failed = any(x is not None and (x.failed or (k == WALL and x.code == 3))
+                         for k, x in ((WALL, w), (POLLUTE, p)))
+            if w is None and p is None:
+                failed = True
+            rec.update(wall_code=w.code if w else None, wall_text=w.text(WALL) if w else None,
+                       pollute_code=p.code if p else None, pollute_text=p.text(POLLUTE) if p else None,
+                       source="checked", result_text=results_text.get(r.row))
+        elif r.skipped:
+            prev = r.prev
+            suspected = "疑似被墙" in prev
+            walled = bool(_WALLED.search(prev))
+            polluted = bool(_POLLUTED.search(prev)) or "被污染" in prev
+            if not (walled or suspected or polluted):
+                walled = True  # 命中了自定义 skip 关键字但看不出具体类型，按被墙计
+            failed = False
+            rec.update(wall_code=1 if walled else (2 if suspected else None),
+                       wall_text="被墙" if walled else ("疑似被墙" if suspected else None),
+                       pollute_code=1 if polluted else None, pollute_text="被污染" if polluted else None,
+                       source="carried", result_text=prev[:255])
+        else:
+            continue
+        rec.update(is_walled=int(walled), is_suspected=int(suspected), is_polluted=int(polluted),
+                   is_abnormal=int(walled or suspected or polluted),
+                   is_failed=int(failed and not (walled or suspected or polluted)))
+        out.append(rec)
+    return out
+
+
+def _db_try(cfg, what: str, fn, *a, **kw):
+    """数据库出错不影响检测、回写和通知：记日志 + 发异常通知后继续。"""
+    try:
+        return fn(*a, **kw)
+    except Exception as e:  # noqa: BLE001
+        log.exception("MySQL %s失败", what)
+        notify_error(cfg, f"{type(e).__name__}: {e}", f"MySQL {what}")
+        return None
+
+
+# ======================= 一轮检测 =======================
 def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True,
-             lark: Optional[LarkAPI] = None, client: Optional[BoceClient] = None) -> str:
+             lark: Optional[LarkAPI] = None, client: Optional[BoceClient] = None,
+             sheet_names: Optional[List[str]] = None, store: Optional[Storage] = None) -> str:
     _stage("读取 Lark 表格")
     now = dt.datetime.now(tz(cfg))
     lark = lark or make_lark(cfg)
     sp = cfg["spreadsheet"]
     sk = cfg.get("skip_known_bad") or {}
     kws = [str(k) for k in (sk.get("keywords") or DEFAULT_SKIP_KEYWORDS)] if sk.get("enabled", True) else None
-    sheets = [read_sheet(lark, sp["token"], s, int(sp.get("header_rows", 1)), int(sp.get("max_rows", 5000)), kws)
-              for s in sp["sheets"]]
+    confs = select_sheets(cfg, sheet_names)
+    sheets = [read_sheet(lark, sheet_token(cfg, s), s, int(sp.get("header_rows", 1)),
+                         int(sp.get("max_rows", 5000)), kws) for s in confs]
 
     hosts: List[str] = []
     for sd in sheets:
@@ -353,11 +472,13 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
     b = cfg["boce"]
     checks = b["checks"]
     cost = len(hosts) * len(checks) * int(b.get("points_per_domain", 10))
-    log.info("本轮去重后域名 %d 个，检测项 %s，预计消耗约 %d 波点", len(hosts), checks, cost)
+    log.info("本轮工作表 %s，去重后域名 %d 个，检测项 %s，预计消耗约 %d 波点",
+             [sd.name for sd in sheets], len(hosts), checks, cost)
 
     if dry_run:
         for sd in sheets:
-            print(f"\n== {sd.name} (sheet_id={sd.sheet_id}) 结果写入 {sd.conf['result_column']} 列 ==")
+            print(f"\n== {sd.name} (sheet_id={sd.sheet_id}) 域名 {sd.conf['domain_column']} 列，"
+                  f"结果写入 {sd.conf['result_column']} 列 ==")
             for r in sd.rows:
                 extra = "  " + " | ".join(f"{t}: {v}" for t, v in r.extras) if r.extras else ""
                 tag = r.host or '【非法域名，跳过】'
@@ -366,6 +487,14 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
                 print(f"  第{r.row}行  {r.raw}  ->  {tag}{extra}")
         print(f"\n去重后共 {len(hosts)} 个域名，检测 {checks}，预计消耗约 {cost} 波点")
         return ""
+
+    store = store if store is not None else make_storage(cfg)
+    run_id = None
+    if store is not None:
+        _stage("MySQL 记录检测批次")
+        run_id = _db_try(cfg, "记录检测批次", store.start_run, now, [sd.name for sd in sheets], len(hosts),
+                         sum(1 for sd in sheets for r in sd.rows if r.skipped), cost)
+        CURRENT_RUN.update(store=store, id=run_id)
 
     _stage("检测前安全检查（域名数上限）")
     limit = int(b.get("max_domains_per_run", 1000))
@@ -376,6 +505,7 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
 
     _stage("查询 boce 波点余额")
     client = client or make_boce(cfg)
+    CURRENT_RUN["client"] = client
     if hosts and b.get("check_balance", True):
         bal = client.balance()
         point = int(float(bal.get("point") or 0))
@@ -393,23 +523,34 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
             "%s进度 %d/%d", boce.KIND_NAME[k], d, t))
 
     stamp = f"{now:%Y-%m-%d %H:%M}"
+    texts: Dict[str, Dict[int, str]] = {}
+    for sd in sheets:
+        texts[sd.name] = {}
+        for r in sd.rows:
+            if not r.active:
+                continue
+            w = res.get(WALL, {}).get(r.host, NOT_RUN) if WALL in checks else NOT_RUN
+            p = res.get(POLLUTE, {}).get(r.host, NOT_RUN) if POLLUTE in checks else NOT_RUN
+            texts[sd.name][r.row] = cfg["result_template"].format(
+                wall=w.text(WALL) if WALL in checks else "未检测",
+                pollute=p.text(POLLUTE) if POLLUTE in checks else "未检测",
+                time=stamp)
+
     _stage("回写检测结果到表格")
     if write and cfg.get("write_back", True):
         for sd in sheets:
-            cells = []
-            for r in sd.rows:
-                if not r.active:
-                    continue
-                w = res.get(WALL, {}).get(r.host, NOT_RUN) if WALL in checks else NOT_RUN
-                p = res.get(POLLUTE, {}).get(r.host, NOT_RUN) if POLLUTE in checks else NOT_RUN
-                text = cfg["result_template"].format(
-                    wall=w.text(WALL) if WALL in checks else "未检测",
-                    pollute=p.text(POLLUTE) if POLLUTE in checks else "未检测",
-                    time=stamp)
-                cells.append((f"{sd.conf['result_column']}{r.row}", text))
+            cells = [(f"{sd.conf['result_column']}{row}", text) for row, text in texts[sd.name].items()]
             if cells:
-                lark.write_cells(sp["token"], sd.sheet_id, cells)
+                lark.write_cells(sd.token or sp["token"], sd.sheet_id, cells)
                 log.info("[%s] 已回写 %d 个单元格到 %s 列", sd.name, len(cells), sd.conf["result_column"])
+
+    if store is not None:
+        _stage("写入 MySQL")
+        for sd in sheets:
+            recs = db_records(cfg, sd, res, now, texts[sd.name], run_id)
+            n = _db_try(cfg, f"写入[{sd.name}]", store.insert_rows, sd.conf, sd.token, recs)
+            if n is not None:
+                log.info("[%s] 已写入 MySQL %d 行", sd.name, n)
 
     _stage("发送结果通知")
     title, lines, text = build_notification(cfg, sheets, res, now)
@@ -419,8 +560,22 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
         log.info("结果通知已发送")
     else:
         log.info("结果通知未发送（--no-notify 或 notify.send_results=false），内容见上方日志")
+    if store is not None and run_id:
+        _db_try(cfg, "更新检测批次", store.finish_run, run_id, "ok", client.calls,
+                finished=dt.datetime.now(tz(cfg)))
+    CURRENT_RUN.update(store=None, id=None, client=None)
     log.info("本轮完成，boce 请求 %d 次", client.calls)
     return text
+
+
+def _mark_run_failed(msg: str) -> None:
+    store, run_id, client = CURRENT_RUN.get("store"), CURRENT_RUN.get("id"), CURRENT_RUN.get("client")
+    CURRENT_RUN.update(store=None, id=None, client=None)
+    if store is not None and run_id:
+        try:
+            store.finish_run(run_id, "error", getattr(client, "calls", 0), msg[:2000])
+        except Exception:  # noqa: BLE001
+            log.exception("更新检测批次状态失败")
 
 
 def safe_run(cfg, error_notify: bool = True, **kw) -> None:
@@ -431,22 +586,101 @@ def safe_run(cfg, error_notify: bool = True, **kw) -> None:
             run_once(cfg, **kw)
     except RuntimeError as e:  # 含 BoceFatal / LarkError / 锁冲突
         log.error("%s", e)
+        _mark_run_failed(str(e))
         if send_err:
             notify_error(cfg, str(e), STAGE["name"])
     except Exception as e:  # noqa: BLE001
         log.exception("检测出错")
+        _mark_run_failed(f"{type(e).__name__}: {e}")
         if send_err:
             notify_error(cfg, f"{type(e).__name__}: {e}", STAGE["name"])
 
 
+# ======================= 周报 =======================
+def report_sheets(cfg) -> List[Dict[str, Any]]:
+    names = cfg["report"].get("sheets") or []
+    return select_sheets(cfg, names) if names else select_sheets(cfg)
+
+
+def run_report(cfg, start: Optional[dt.date] = None, send_mail: bool = True,
+               store: Optional[Storage] = None, mail_fn=None) -> str:
+    """生成周报 PDF（可选发送邮件），返回 PDF 路径。"""
+    import mailer
+    import report as rpt
+    rc = cfg["report"]
+    now = dt.datetime.now(tz(cfg))
+    begin, end = rpt.period_for(now.date(), int(rc.get("days") or 7), start)
+    store = store if store is not None else Storage(cfg["database"])
+    title = rc.get("title") or "域名被墙/污染检测周报"
+    sums = []
+    for s in report_sheets(cfg):
+        try:
+            rows = store.fetch_rows(s, begin, end)
+            before = store.abnormal_before(s, begin)
+            sums.append(rpt.summarize(s["name"], rows, before, begin, end))
+        except Exception as e:  # noqa: BLE001
+            log.exception("[%s] 读取周报数据失败", s["name"])
+            sums.append(rpt.SheetSummary(s["name"], [], error=f"{type(e).__name__}: {e}"))
+    out_dir = resolve_path(rc.get("output_dir") or "reports")
+    fname = f"{rc.get('file_prefix') or '检测周报'}_{begin:%Y%m%d}-{end:%Y%m%d}.pdf"
+    path = os.path.join(out_dir, fname)
+    rpt.build_pdf(path, title, begin, end, sums, now, rc.get("font_path") or "",
+                  int(rc.get("max_domain_list") or 300))
+    log.info("周报已生成：%s", path)
+
+    mcfg = cfg.get("mail") or {}
+    status, err, to = "ok", "", ""
+    if send_mail and rc.get("send_mail", True):
+        if not mailer.configured(mcfg):
+            status, err = "mail_failed", "mail 未配置（SMTP_HOST / SMTP_USERNAME / MAIL_RECIPIENTS）"
+            log.warning("周报未发送邮件：%s", err)
+        else:
+            subject = (mcfg.get("MAIL_SUBJECT") or title) + f" {begin:%Y-%m-%d}~{end:%Y-%m-%d}"
+            body = rpt.text_summary(title, begin, end, sums)
+            try:
+                to = ", ".join((mail_fn or mailer.send_mail)(mcfg, subject, body, [path]))
+            except Exception as e:  # noqa: BLE001
+                log.exception("周报邮件发送失败")
+                status, err = "mail_failed", f"{type(e).__name__}: {e}"
+                notify_error(cfg, err, "发送周报邮件")
+    try:
+        store.record_report(begin, end, path, to, status, err)
+    except Exception:  # noqa: BLE001
+        log.exception("记录周报生成结果失败")
+    keep = int((cfg.get("database") or {}).get("retention_days") or 0)
+    if keep > 0:
+        _db_try(cfg, "清理过期数据", store.purge, cfg["spreadsheet"]["sheets"], keep, now.date())
+    return path
+
+
+def safe_report(cfg, **kw) -> None:
+    try:
+        run_report(cfg, **kw)
+    except Exception as e:  # noqa: BLE001
+        log.exception("生成周报出错")
+        notify_error(cfg, f"{type(e).__name__}: {e}", "生成周报")
+
+
 # ======================= 调度 =======================
-def next_run(cfg, now: dt.datetime) -> dt.datetime:
-    s = cfg["schedule"]
+def sheet_schedule(cfg, sconf: Dict[str, Any]) -> Dict[str, Any]:
+    """工作表自己的 schedule 覆盖全局 schedule 中写到的项，没写的项沿用全局。"""
+    sched = dict(cfg["schedule"])
+    own = sconf.get("schedule") or {}
+    if own:
+        # 单独配置了 times 时不再继承全局的 interval_minutes，反之亦然，避免两种方式混用
+        if "times" in own and "interval_minutes" not in own:
+            sched["interval_minutes"] = 0
+        sched.update(own)
+    return sched
+
+
+def next_run(cfg, now: dt.datetime, sched: Optional[Dict[str, Any]] = None) -> dt.datetime:
+    s = sched if sched is not None else cfg["schedule"]
     iv = int(s.get("interval_minutes") or 0)
     if iv > 0:
         return now + dt.timedelta(minutes=iv)
-    times = sorted(dt.datetime.strptime(t, "%H:%M").time() for t in (s.get("times") or ["09:00"]))
-    weekdays = set(s.get("weekdays") or range(1, 8))
+    times = sorted(dt.datetime.strptime(str(t), "%H:%M").time() for t in (s.get("times") or ["09:00"]))
+    weekdays = set(int(x) for x in (s.get("weekdays") or range(1, 8)))
     for add in range(0, 8):
         day = (now + dt.timedelta(days=add)).date()
         if day.isoweekday() not in weekdays:
@@ -458,19 +692,69 @@ def next_run(cfg, now: dt.datetime) -> dt.datetime:
     raise SystemExit("schedule 配置无法得到下次运行时间，请检查 times / weekdays")
 
 
+def report_enabled(cfg) -> bool:
+    return bool(cfg["report"].get("enabled", False)) and db_enabled(cfg)
+
+
+def next_report(cfg, now: dt.datetime) -> dt.datetime:
+    rc = cfg["report"]
+    return next_run(cfg, now, {"times": [rc.get("time") or "09:00"], "weekdays": [int(rc.get("weekday") or 1)]})
+
+
+def initial_jobs(cfg, now: dt.datetime) -> Dict[str, dt.datetime]:
+    jobs = {"sheet:" + s["name"]: next_run(cfg, now, sheet_schedule(cfg, s)) for s in select_sheets(cfg)}
+    if report_enabled(cfg):
+        jobs["report"] = next_report(cfg, now)
+    return jobs
+
+
+def show_schedule(cfg) -> None:
+    now = dt.datetime.now(tz(cfg))
+    for s in cfg["spreadsheet"]["sheets"]:
+        if not s.get("enabled", True):
+            print(f"{s['name']}: 已停用 (enabled: false)")
+            continue
+        sc = sheet_schedule(cfg, s)
+        how = (f"每 {sc['interval_minutes']} 分钟" if int(sc.get("interval_minutes") or 0) > 0
+               else f"每周 {sc.get('weekdays') or '1-7'} 的 {sc.get('times') or ['09:00']}")
+        src = "单独配置" if s.get("schedule") else "全局 schedule"
+        print(f"{s['name']}: {how}（{src}），下次 {next_run(cfg, now, sc):%Y-%m-%d %H:%M}")
+    if report_enabled(cfg):
+        print(f"周报: 每周{cfg['report'].get('weekday', 1)} {cfg['report'].get('time', '09:00')}，"
+              f"下次 {next_report(cfg, now):%Y-%m-%d %H:%M}")
+    else:
+        print("周报: 未启用（需要 report.enabled 和 database.enabled 都为 true）")
+
+
 def serve(cfg) -> None:
     z = tz(cfg)
     if cfg["schedule"].get("run_on_start"):
         safe_run(cfg)
+    jobs = initial_jobs(cfg, dt.datetime.now(z))
     while True:
-        nxt = next_run(cfg, dt.datetime.now(z))
-        log.info("下次检测时间：%s", nxt.strftime("%Y-%m-%d %H:%M"))
+        due_at = min(jobs.values())
+        log.info("下次任务：%s", "；".join(f"{k.replace('sheet:', '')} {v:%m-%d %H:%M}"
+                                         for k, v in sorted(jobs.items(), key=lambda x: x[1])))
         while True:
-            left = (nxt - dt.datetime.now(z)).total_seconds()
+            left = (due_at - dt.datetime.now(z)).total_seconds()
             if left <= 0:
                 break
             time.sleep(min(left, 60))
-        safe_run(cfg)
+        now = dt.datetime.now(z)
+        due = [k for k, v in jobs.items() if v <= now]
+        names = [k[6:] for k in due if k.startswith("sheet:")]
+        if names:
+            # 同一时刻到点的工作表合并为一轮（共用余额检查、去重和一条通知）
+            safe_run(cfg, sheet_names=names)
+        if "report" in due:
+            safe_report(cfg)
+        after = dt.datetime.now(z)
+        for k in due:
+            if k == "report":
+                jobs[k] = next_report(cfg, after)
+            else:
+                s = select_sheets(cfg, [k[6:]])[0]
+                jobs[k] = next_run(cfg, after, sheet_schedule(cfg, s))
 
 
 # ======================= 入口 =======================
@@ -478,6 +762,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Lark 表格域名 被墙/污染 检测")
     ap.add_argument("-c", "--config", default=os.path.join(BASE_DIR, "config.yaml"))
     ap.add_argument("--once", action="store_true", help="立即检测一轮后退出")
+    ap.add_argument("--sheet", action="append", help="只处理指定工作表，可重复（配合 --once / --dry-run）")
     ap.add_argument("--dry-run", action="store_true", help="只读表格，不调用 boce、不回写、不通知")
     ap.add_argument("--no-write", action="store_true", help="不回写表格")
     ap.add_argument("--no-notify", action="store_true", help="不发送结果通知（出错时仍发异常通知）")
@@ -488,6 +773,12 @@ def main() -> None:
                     help="向异常通知群发送一条测试消息（不会发到结果通知群）")
     ap.add_argument("--test-result-notify", action="store_true",
                     help="向结果通知群发送一条测试消息（仅在需要验证结果群时使用）")
+    ap.add_argument("--show-schedule", action="store_true", help="显示每个工作表和周报的下次运行时间")
+    ap.add_argument("--init-db", action="store_true", help="创建本服务的 MySQL 库和每个工作表的数据表")
+    ap.add_argument("--report", action="store_true", help="立即生成周报 PDF")
+    ap.add_argument("--report-start", help="周报开始日期 YYYY-MM-DD，默认为今天往前 report.days 天")
+    ap.add_argument("--no-mail", action="store_true", help="生成周报但不发邮件")
+    ap.add_argument("--test-mail", action="store_true", help="发送一封测试邮件")
     a = ap.parse_args()
 
     cfg = load_config(a.config)
@@ -499,6 +790,24 @@ def main() -> None:
     if a.list_chats:
         for c in make_lark(cfg).list_my_chats():
             print(c.get("chat_id"), c.get("name"))
+        return
+    if a.show_schedule:
+        show_schedule(cfg)
+        return
+    if a.init_db:
+        st = Storage(cfg["database"])
+        for s in cfg["spreadsheet"]["sheets"]:
+            print(f"{s['name']} -> {st.db}.{st.ensure_sheet_table(s, sheet_token(cfg, s))}")
+        print(f"库 {st.db} 已就绪（含 sheet_tables / check_runs / weekly_reports）")
+        return
+    if a.test_mail:
+        import mailer
+        to = mailer.send_mail(cfg.get("mail") or {}, "被墙/污染检测 测试邮件", "邮件配置正常 ✅（这是测试邮件）")
+        print("测试邮件已发送：" + ", ".join(to))
+        return
+    if a.report:
+        start = dt.datetime.strptime(a.report_start, "%Y-%m-%d").date() if a.report_start else None
+        print(run_report(cfg, start=start, send_mail=not a.no_mail))
         return
     if a.test_result_notify:
         send_notify(cfg, None, "被墙/污染检测 测试通知", [[{"tag": "text", "text": "结果通知群配置正常 ✅"}]])
@@ -515,7 +824,7 @@ def main() -> None:
         return
     if a.dry_run or a.once:
         safe_run(cfg, error_notify=not a.silent, dry_run=a.dry_run, write=not a.no_write,
-                 notify=not (a.no_notify or a.silent))
+                 notify=not (a.no_notify or a.silent), sheet_names=a.sheet)
         return
     log.info("服务启动，配置文件 %s", a.config)
     serve(cfg)
