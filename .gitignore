@@ -8,3 +8,4 @@ venv/
 __pycache__/
 *.pyc
 reports/
+pending_notify.json

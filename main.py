@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import re
 import logging
 import logging.handlers
@@ -296,6 +297,66 @@ def _send_to(cfg, lark: Optional[LarkAPI], target: Dict[str, Any], title: str,
     return sent
 
 
+def notify_times(cfg) -> List[str]:
+    """notify.send_times 不为空时，检测结果先存起来，到这些时间点统一发到结果群。"""
+    return [str(t) for t in (cfg["notify"].get("send_times") or []) if str(t).strip()]
+
+
+def pending_path(cfg) -> str:
+    return resolve_path(cfg["notify"].get("pending_file") or "pending_notify.json")
+
+
+def _load_pending(cfg) -> List[Dict[str, Any]]:
+    p = pending_path(cfg)
+    if not os.path.exists(p):
+        return []
+    with open(p, encoding="utf-8") as f:
+        return json.load(f) or []
+
+
+def _save_pending(cfg, items: List[Dict[str, Any]]) -> None:
+    p = pending_path(cfg)
+    if not items:
+        if os.path.exists(p):
+            os.remove(p)
+        return
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False)
+    os.replace(tmp, p)
+
+
+def queue_notify(cfg, title: str, lines: List[List[Dict[str, Any]]]) -> None:
+    """结果通知先存到 pending 文件（服务重启也不会丢），到 notify.send_times 再发。"""
+    items = _load_pending(cfg)
+    items.append({"title": title, "lines": lines})
+    _save_pending(cfg, items)
+    log.info("结果通知已暂存，将在 %s 发送（当前待发 %d 条）", "/".join(notify_times(cfg)), len(items))
+
+
+def flush_pending(cfg, lark: Optional[LarkAPI] = None) -> int:
+    """把暂存的结果通知按检测先后逐条发出，返回发送条数。发送失败的留到下次。"""
+    items = _load_pending(cfg)
+    sent = 0
+    try:
+        for it in items:
+            send_notify(cfg, lark, it["title"], it["lines"])
+            sent += 1
+    finally:
+        _save_pending(cfg, items[sent:])
+    if items:
+        log.info("暂存的结果通知已发送 %d/%d 条", sent, len(items))
+    return sent
+
+
+def safe_flush(cfg) -> None:
+    try:
+        flush_pending(cfg)
+    except Exception as e:  # noqa: BLE001
+        log.exception("发送暂存的结果通知失败")
+        notify_error(cfg, f"{type(e).__name__}: {e}", "定时发送结果通知")
+
+
 def send_notify(cfg, lark: Optional[LarkAPI], title: str, lines: List[List[Dict[str, Any]]]) -> None:
     """检测结果 -> 结果通知群（notify.webhook_url / notify.chat_id）"""
     if not _send_to(cfg, lark, cfg["notify"], title, lines):
@@ -343,11 +404,13 @@ def make_boce(cfg) -> BoceClient:
     return BoceClient(
         key=b.get("key", ""), base_url=b.get("base_url") or "https://api.boce.com/v3",
         timeout=int(b.get("timeout_seconds", 180)),
-        min_interval_seconds=float(b.get("min_interval_seconds", 15)),
+        min_interval_seconds=float(b.get("min_interval_seconds", 1)),
         batch_size=int(b.get("batch_size", 10)),
         no_resource_retries=int(b.get("no_resource_retries", 1)),
         no_resource_retry_delay=float(b.get("no_resource_retry_delay", 60)),
         retry_on_network_error=bool(b.get("retry_on_network_error", False)),
+        no_result_retries=int(b.get("no_result_retries", 1)),
+        no_result_retry_delay=float(b.get("no_result_retry_delay", 30)),
     )
 
 
@@ -470,7 +533,8 @@ def _db_try(cfg, what: str, fn, *a, **kw):
 # ======================= 一轮检测 =======================
 def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True,
              lark: Optional[LarkAPI] = None, client: Optional[BoceClient] = None,
-             sheet_names: Optional[List[str]] = None, store: Optional[Storage] = None) -> str:
+             sheet_names: Optional[List[str]] = None, store: Optional[Storage] = None,
+             notify_now: bool = False) -> str:
     _stage("读取 Lark 表格")
     now = dt.datetime.now(tz(cfg))
     lark = lark or make_lark(cfg)
@@ -575,8 +639,11 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
     title, lines, text = build_notification(cfg, sheets, res, now)
     log.info("通知内容：\n%s\n%s", title, text)
     if notify and cfg["notify"].get("send_results", True):
-        send_notify(cfg, lark, title, lines)
-        log.info("结果通知已发送")
+        if notify_times(cfg) and not notify_now:
+            queue_notify(cfg, title, lines)
+        else:
+            send_notify(cfg, lark, title, lines)
+            log.info("结果通知已发送")
     else:
         log.info("结果通知未发送（--no-notify 或 notify.send_results=false），内容见上方日志")
     if store is not None and run_id:
@@ -722,7 +789,13 @@ def initial_jobs(cfg, now: dt.datetime) -> Dict[str, dt.datetime]:
     jobs = {"sheet:" + s["name"]: next_run(cfg, now, sheet_schedule(cfg, s)) for s in select_sheets(cfg)}
     if report_enabled(cfg):
         jobs["report"] = next_report(cfg, now)
+    if notify_times(cfg):
+        jobs["notify"] = next_notify(cfg, now)
     return jobs
+
+
+def next_notify(cfg, now: dt.datetime) -> dt.datetime:
+    return next_run(cfg, now, {"times": notify_times(cfg), "weekdays": cfg["notify"].get("send_weekdays")})
 
 
 def show_schedule(cfg) -> None:
@@ -741,6 +814,11 @@ def show_schedule(cfg) -> None:
               f"下次 {next_report(cfg, now):%Y-%m-%d %H:%M}")
     else:
         print("周报: 未启用（需要 report.enabled 和 database.enabled 都为 true）")
+    if notify_times(cfg):
+        print(f"结果通知: 检测完暂存，每天 {notify_times(cfg)} 统一发送，下次 {next_notify(cfg, now):%Y-%m-%d %H:%M}"
+              f"（当前待发 {len(_load_pending(cfg))} 条）")
+    else:
+        print("结果通知: 每轮检测完立即发送")
 
 
 def serve(cfg) -> None:
@@ -765,10 +843,14 @@ def serve(cfg) -> None:
             safe_run(cfg, sheet_names=names)
         if "report" in due:
             safe_report(cfg)
+        if "notify" in due:
+            safe_flush(cfg)
         after = dt.datetime.now(z)
         for k in due:
             if k == "report":
                 jobs[k] = next_report(cfg, after)
+            elif k == "notify":
+                jobs[k] = next_notify(cfg, after)
             else:
                 s = select_sheets(cfg, [k[6:]])[0]
                 jobs[k] = next_run(cfg, after, sheet_schedule(cfg, s))
@@ -796,6 +878,9 @@ def main() -> None:
     ap.add_argument("--report-start", help="周报开始日期 YYYY-MM-DD，默认为今天往前 report.days 天")
     ap.add_argument("--no-mail", action="store_true", help="生成周报但不发邮件")
     ap.add_argument("--test-mail", action="store_true", help="发送一封测试邮件")
+    ap.add_argument("--queue-notify", action="store_true",
+                    help="配合 --once：结果通知也按 notify.send_times 暂存（默认手动 --once 立即发送）")
+    ap.add_argument("--send-pending", action="store_true", help="立即发送暂存的结果通知")
     a = ap.parse_args()
 
     cfg = load_config(a.config)
@@ -822,6 +907,9 @@ def main() -> None:
         to = mailer.send_mail(cfg.get("mail") or {}, "被墙/污染检测 测试邮件", "邮件配置正常 ✅（这是测试邮件）")
         print("测试邮件已发送：" + ", ".join(to))
         return
+    if a.send_pending:
+        print(f"已发送 {flush_pending(cfg)} 条暂存的结果通知")
+        return
     if a.report:
         start = dt.datetime.strptime(a.report_start, "%Y-%m-%d").date() if a.report_start else None
         print(run_report(cfg, start=start, send_mail=not a.no_mail))
@@ -841,7 +929,7 @@ def main() -> None:
         return
     if a.dry_run or a.once:
         safe_run(cfg, error_notify=not a.silent, dry_run=a.dry_run, write=not a.no_write,
-                 notify=not (a.no_notify or a.silent), sheet_names=a.sheet)
+                 notify=not (a.no_notify or a.silent), sheet_names=a.sheet, notify_now=not a.queue_notify)
         return
     log.info("服务启动，配置文件 %s", a.config)
     serve(cfg)

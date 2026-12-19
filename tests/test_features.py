@@ -276,6 +276,84 @@ class TestMail(unittest.TestCase):
         self.assertEqual(len(list(calls["msg"].iter_attachments())), 1)
 
 
+class TestFastRequests(unittest.TestCase):
+    def test_no_wait_when_interval_zero(self):
+        sleeps = []
+        c = boce.BoceClient("k", sleep=sleeps.append, session=FakeSession(), batch_size=1, min_interval_seconds=0)
+        c.check(boce.WALL, ["a.com", "b.com", "c.com"])
+        self.assertEqual(sleeps, [])                              # 拿到返回值就发下一批
+
+    def test_missing_result_retried_after_wait(self):
+        class S(FakeSession):
+            n = 0
+
+            def get(self, url, params=None, timeout=None):
+                self.calls.append((url, dict(params or {})))
+                S.n += 1
+                hosts = params["host"].split(",")
+                data = {h: 0 for h in hosts if not (h == "b.com" and S.n == 1)}   # 第一次缺 b.com
+                return __import__("test_service").Resp({"error_code": 0, "data": data})
+        sess, sleeps = S(), []
+        c = boce.BoceClient("k", sleep=sleeps.append, session=sess, min_interval_seconds=0,
+                            no_result_retries=1, no_result_retry_delay=30)
+        r = c.check(boce.POLLUTE, ["a.com", "b.com"])
+        self.assertEqual([x[1]["host"] for x in sess.calls], ["a.com,b.com", "b.com"])  # 只重试缺的
+        self.assertEqual(sleeps, [30])
+        self.assertEqual(r["b.com"].text(boce.POLLUTE), "正常")
+
+    def test_timeout_retry_only_when_enabled(self):
+        sess = FakeSession(timeout_hosts={"a.com"})
+        c = boce.BoceClient("k", sleep=lambda s: None, session=sess, retry_on_network_error=True,
+                            no_result_retries=2)
+        c.check(boce.POLLUTE, ["a.com"])
+        self.assertEqual(len(sess.calls), 3)                       # 1 次 + 重试 2 次
+
+
+class TestDeferredNotify(unittest.TestCase):
+    def setUp(self):
+        self.cfg = load_cfg()
+        self.cfg["notify"]["send_times"] = ["10:00"]
+        self.cfg["notify"]["pending_file"] = os.path.join(tempfile.mkdtemp(), "pending.json")
+
+    def test_queue_then_flush(self):
+        cfg = self.cfg
+        sent = []
+        lark = FakeLark({"VTY": [["域名"], ["bad-wall.com"]]})
+        with mock.patch.object(main, "send_notify", lambda c, lk, t, lines: sent.append(t)):
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
+            self.assertEqual(sent, [])                              # 检测完不立即发
+            self.assertEqual(len(main._load_pending(cfg)), 2)
+            self.assertEqual(main.flush_pending(cfg), 2)
+            self.assertEqual(len(sent), 2)
+            self.assertFalse(os.path.exists(cfg["notify"]["pending_file"]))
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"], notify_now=True)
+            self.assertEqual(len(sent), 3)                          # 手动 --once 立即发
+
+    def test_flush_keeps_unsent_on_failure(self):
+        cfg = self.cfg
+        main._save_pending(cfg, [{"title": "a", "lines": []}, {"title": "b", "lines": []}])
+        calls = []
+
+        def fail_second(c, lk, t, lines):
+            calls.append(t)
+            if t == "b":
+                raise RuntimeError("webhook down")
+        with mock.patch.object(main, "send_notify", fail_second):
+            with self.assertRaises(RuntimeError):
+                main.flush_pending(cfg)
+        self.assertEqual([x["title"] for x in main._load_pending(cfg)], ["b"])
+
+    def test_notify_job(self):
+        cfg = self.cfg
+        cfg["schedule"]["times"] = ["04:00"]
+        z = main.tz(cfg)
+        now = dt.datetime(2026, 12, 19, 16, 0, tzinfo=z)
+        jobs = main.initial_jobs(cfg, now)
+        self.assertEqual(jobs["notify"], dt.datetime(2026, 12, 20, 10, 0, tzinfo=z))
+        self.assertEqual(jobs["sheet:20261115购买"], dt.datetime(2026, 12, 20, 4, 0, tzinfo=z))
+
+
 @unittest.skipUnless(os.environ.get("WALL_TEST_MYSQL"), "设置 WALL_TEST_MYSQL=user:pass@host:port 才运行")
 class TestMySQL(unittest.TestCase):
     DB = "wall_inspection_unittest"
