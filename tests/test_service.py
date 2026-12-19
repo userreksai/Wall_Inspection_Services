@@ -67,7 +67,7 @@ class FakeLark:
 
     def read_range(self, token, rng):
         sid = rng.split("!")[0]
-        return self.sheets[sid[3:]]
+        return self.sheets.get(sid[3:], [["域名", "检测结果"]])
 
     def write_cells(self, token, sheet_id, cells, chunk=100):
         self.writes.setdefault(sheet_id, []).extend(cells)
@@ -78,6 +78,7 @@ def load_cfg():
         raw = yaml.safe_load(f)
     p = os.path.join(ROOT, "tests", "_tmp_cfg.yaml")
     raw["boce"]["key"] = "testkey"
+    raw["database"]["enabled"] = False      # 单元测试不连数据库（MySQL 测试见 test_storage.py）
     with open(p, "w", encoding="utf-8") as f:
         yaml.safe_dump(raw, f, allow_unicode=True)
     try:

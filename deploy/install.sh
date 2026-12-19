@@ -5,11 +5,11 @@ APP_DIR=/opt/wall_inspection_services
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 apt-get update -y
-apt-get install -y python3 python3-venv python3-pip rsync
+apt-get install -y python3 python3-venv python3-pip rsync fonts-wqy-microhei
 
 id wallcheck >/dev/null 2>&1 || useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin wallcheck
 
-mkdir -p "$APP_DIR"
+mkdir -p "$APP_DIR" "$APP_DIR/reports"
 if [ "$SRC_DIR" != "$APP_DIR" ]; then
   rsync -a --exclude venv --exclude config.yaml --exclude '*.log*' --exclude '.git' "$SRC_DIR"/ "$APP_DIR"/
 fi

@@ -34,15 +34,46 @@ spreadsheet:
   token: "shtxxxxxxxxxxxxxxxx"
   header_rows: 1                      # 表头行数，从下一行开始读数据
   max_rows: 5000                      # 每个工作表最多读多少行
+  # 要监控的工作表，每个工作表一项。每项可用的配置：
+  #   name            工作表名称（表格底部标签页的名字，忽略空格），必填
+  #   domain_column   域名所在列，默认 A
+  #   result_column   检测结果回写到哪一列，必填
+  #   notify_columns  群通知时一并带出的列（有内容才显示），列名取第 1 行表头；不需要写 []
+  #   schedule        （可选）这个工作表自己的检测时间/周期，写法同下方全局 schedule，
+  #                   只写需要改的项，没写的项沿用全局 schedule；整项不写则完全按全局 schedule 检测
+  #   enabled         （可选）false = 暂停检测这个工作表，默认 true
+  #   token           （可选）工作表在另一个表格文件里时填那个表格的 token，不写用上面的 spreadsheet.token
+  #   db_table        （可选）MySQL 中存这个工作表数据的表名（字母/数字/下划线）。
+  #                   不写自动生成：VTY -> sheet_vty；含中文的名字加哈希，如 20261115购买 -> sheet_20261115_xxxxxx
+  #                   改了工作表名称但想继续用原来的历史数据时，把 db_table 固定写成原来的表名
   sheets:
-    - name: "20261115购买"            # 工作表名称（标签页名字，忽略空格）
-      domain_column: "A"              # 域名列
-      result_column: "G"              # 检测结果回写列
-      notify_columns: ["B"]           # 通知时一并带出的列（有内容才显示），列名取第 1 行表头
+    - name: "20261115购买"
+      domain_column: "A"
+      result_column: "G"
+      notify_columns: ["B"]
+      # 没写 schedule：按全局 schedule 检测
+
     - name: "20261122购买"
       domain_column: "A"
       result_column: "H"
       notify_columns: ["D", "E", "F", "G"]
+
+    - name: "VTY"                     # A 列域名、B 列检测结果（第 1 行是表头）
+      domain_column: "A"
+      result_column: "B"
+      notify_columns: []
+      schedule:                       # VTY 单独的检测周期示例：每天 08:00、14:00、20:00
+        times: ["08:00", "14:00", "20:00"]
+        weekdays: [1, 2, 3, 4, 5, 6, 7]
+      # schedule:                     # 或者：每 4 小时检测一次
+      #   interval_minutes: 240
+
+    # - name: "BTY-中国站"             # 以后新增工作表照这个格式加一项即可
+    #   domain_column: "A"
+    #   result_column: "B"
+    #   notify_columns: []
+    #   schedule:
+    #     times: ["10:00"]
 
 # 回写到结果列的文字。可用变量：{wall} {pollute} {time}
 # {wall}: 正常 / 被墙 / 疑似被墙 / 暂无资源 / 域名格式错误 / 检测超时 / 请求失败 ...
@@ -57,13 +88,16 @@ skip_known_bad:
   enabled: true
   keywords: ["被墙:被墙", "被墙:疑似被墙", "污染:被污染"]   # 修改了 result_template 时要同步修改
 
-# ---------- 检测频率 / 时间 ----------
+# ---------- 检测频率 / 时间（全局默认）----------
+# 没有单独写 schedule 的工作表都按这里检测；工作表自己写了 schedule 的，以工作表的为准。
+# 多个工作表在同一时刻到点时合并成一轮：一起查余额、重复域名只测一次、发一条通知。
+# 查看每个工作表下次检测时间：python main.py --show-schedule
 schedule:
-  timezone: "Asia/Shanghai"
-  times: ["09:00", "21:00"]           # 每天几点检测（可多个）
+  timezone: "Asia/Shanghai"           # 时区（检测时间、数据库时间、周报日期都按这个时区），只在全局设置
+  times: ["09:00", "21:00"]           # 每天几点检测（可多个，24 小时制 HH:MM）
   weekdays: [1, 2, 3, 4, 5, 6, 7]     # 哪些天检测，1=周一 … 7=周日
   interval_minutes: 0                 # >0 时改为每隔 N 分钟检测一次（忽略 times/weekdays），建议不小于 60
-  run_on_start: false                 # 服务启动时是否立即检测一次
+  run_on_start: false                 # 服务启动时是否立即把所有工作表检测一次
 
 # ---------- 通知 ----------
 notify:
@@ -88,5 +122,55 @@ notify:
     chat_id: ""
     title: "⚠️ 被墙/污染检测异常"
 
-log_file: "wall_inspection.log"
+# ---------- MySQL 数据留存 ----------
+# 每轮检测结果按天留存，周报从这里读取。
+# 程序只使用下面 database 指定的库：不存在时自动创建（CREATE DATABASE IF NOT EXISTS），
+# 只在这个库里建表/写入/清理过期数据，不会访问或改动服务器上的其它库。
+# 每个工作表单独一张表（互不影响），另有 sheet_tables（工作表↔表名对照）、check_runs（每轮检测记录）、
+# weekly_reports（周报生成记录）三张表。首次部署可先运行 python main.py --init-db 建库建表。
+database:
+  enabled: true                       # false = 不写数据库（周报也会停用）
+  host: "127.0.0.1"                   # MySQL 地址，本机填 127.0.0.1
+  port: 3306                          # MySQL 端口
+  user: "root"                        # 登录用户（需要有建库权限；若没有，先让 DBA 建好下面的库并授权给该用户）
+  password: ""                        # 登录密码
+  database: "wall_inspection"         # 本服务专用的库名（字母/数字/下划线），不要填已有业务库
+  charset: "utf8mb4"                  # 字符集，保持 utf8mb4 以支持中文
+  unix_socket: ""                     # （可选）用 socket 连接时填，如 /var/run/mysqld/mysqld.sock，一般留空
+  connect_timeout: 10                 # 连接超时（秒）
+  # 数据保留天数，默认 60 天（约两个月）。每天第一次检测写库后自动删除更早的数据
+  # （每个工作表的检测明细、check_runs 检测批次、weekly_reports 周报记录），只删本库里的这些表；
+  # 0 = 永久保留。注意：保留天数要大于 report.days，否则周报会缺数据
+  retention_days: 60
+
+# ---------- 每周检测报告（PDF）----------
+# 按天统计每个工作表：当天检测了多少域名、多少被墙/疑似被墙/被污染、异常率，并列出异常域名明细。
+# 需要 database.enabled: true。手动生成：python main.py --report [--no-mail] [--report-start 2026-12-14]
+report:
+  enabled: true                       # 是否定时生成周报
+  weekday: 1                          # 每周几生成，1=周一 … 7=周日
+  time: "09:00"                       # 几点生成（HH:MM，按 schedule.timezone）
+  days: 7                             # 统计最近几天（不含生成当天）。周一 09:00 生成、days=7 即统计上周一到周日
+  sheets: []                          # 报告包含哪些工作表，[] = 所有启用的工作表；如 ["VTY", "20261115购买"]
+  title: "域名被墙/污染检测周报"       # PDF 标题，也是邮件主题的默认值
+  output_dir: "reports"               # PDF 保存目录（相对路径以程序目录为准）
+  file_prefix: "检测周报"              # PDF 文件名前缀，文件名如 检测周报_20261214-20261220.pdf
+  max_domain_list: 300                # 每个工作表最多列出多少个异常域名明细
+  font_path: ""                       # 中文字体文件路径，留空自动查找（install.sh 会安装文泉驿微米黑）
+  send_mail: true                     # 生成后是否发邮件（mail 段需配置）
+
+# ---------- 邮件服务器（发送周报）----------
+mail:
+  SMTP_HOST: ""                       # SMTP 服务器地址，如 smtp.exmail.qq.com / smtp.163.com
+  SMTP_PORT: 465                      # 端口：465 用 ssl；587 通常用 starttls；25 一般用 none
+  SMTP_SECURITY: "ssl"                # 加密方式：ssl / starttls / none
+  SMTP_TIMEOUT: 30                    # 连接超时（秒）
+  SMTP_USERNAME: ""                   # 完整发件邮箱，同时作为 SMTP 登录账号
+  SMTP_AUTH_CODE: ""                  # 邮箱授权码或密码
+  MAIL_RECIPIENTS: [""]               # 收件人列表，如 ["a@x.com", "b@x.com"]
+  MAIL_CC: []                         # 抄送列表，不需要留 []
+  MAIL_SUBJECT: ""                    # 邮件主题，留空用 report.title；实际主题后面会自动加上统计日期
+  MAIL_SENDER_NAME: ""                # 发件人显示名称，如 “域名检测”
+
+log_file: "wall_inspection.log"       # 日志文件（10MB 轮转，保留 5 个）
 lock_file: "wall_inspection.lock"     # 防止定时任务与手动执行同时跑，重复扣费
