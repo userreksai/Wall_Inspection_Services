@@ -138,7 +138,10 @@ database:
   charset: "utf8mb4"                  # 字符集，保持 utf8mb4 以支持中文
   unix_socket: ""                     # （可选）用 socket 连接时填，如 /var/run/mysqld/mysqld.sock，一般留空
   connect_timeout: 10                 # 连接超时（秒）
-  retention_days: 400                 # 检测明细保留天数，超过的在每次生成周报后删除；0 = 永久保留
+  # 数据保留天数，默认 60 天（约两个月）。每天第一次检测写库后自动删除更早的数据
+  # （每个工作表的检测明细、check_runs 检测批次、weekly_reports 周报记录），只删本库里的这些表；
+  # 0 = 永久保留。注意：保留天数要大于 report.days，否则周报会缺数据
+  retention_days: 60
 
 # ---------- 每周检测报告（PDF）----------
 # 按天统计每个工作表：当天检测了多少域名、多少被墙/疑似被墙/被污染、异常率，并列出异常域名明细。

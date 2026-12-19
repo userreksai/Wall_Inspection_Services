@@ -199,7 +199,7 @@ database:
   user: "root"
   password: "你的密码"
   database: "wall_inspection"   # 本服务专用库，不存在时自动创建
-  retention_days: 400
+  retention_days: 60            # 只保留最近 60 天（约两个月）的数据
 ```
 
 程序只在 `database.database` 这个库里操作（`CREATE DATABASE IF NOT EXISTS`、建表、插入、删除过期行），
@@ -211,6 +211,8 @@ database:
 | `sheet_tables` | 工作表名 ↔ 表名 对照 |
 | `check_runs` | 每轮检测：开始/结束时间、工作表、域名数、boce 请求数、预计波点、成功/失败及原因 |
 | `weekly_reports` | 每次周报：统计区间、PDF 路径、收件人、发送结果 |
+
+数据默认只保留 60 天：每天第一次检测写库后，自动删除更早的检测明细、检测批次和周报记录（只删本库这几张表的过期行）。
 
 表名默认由工作表名生成（含中文时加 6 位哈希）；想固定表名在工作表里写 `db_table: "xxx"`。
 数据库出错不会影响检测、回写表格和群通知，只发异常通知。

@@ -351,6 +351,23 @@ def make_boce(cfg) -> BoceClient:
     )
 
 
+_PURGED = {"date": None}
+
+
+def retention_days(cfg) -> int:
+    v = (cfg.get("database") or {}).get("retention_days")
+    return 60 if v is None or v == "" else int(v)
+
+
+def purge_old(cfg, store: Storage, today: dt.date) -> None:
+    """删除超过 database.retention_days 天的数据（默认 60 天≈两个月），每天最多执行一次。"""
+    keep = retention_days(cfg)
+    if keep <= 0 or _PURGED["date"] == today:
+        return
+    if _db_try(cfg, "清理过期数据", store.purge, cfg["spreadsheet"]["sheets"], keep, today) is not None:
+        _PURGED["date"] = today
+
+
 # ======================= 一轮检测 =======================
 class FileLock:
     def __init__(self, path: str):
@@ -552,6 +569,8 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
             if n is not None:
                 log.info("[%s] 已写入 MySQL %d 行", sd.name, n)
 
+        purge_old(cfg, store, now.date())
+
     _stage("发送结果通知")
     title, lines, text = build_notification(cfg, sheets, res, now)
     log.info("通知内容：\n%s\n%s", title, text)
@@ -647,9 +666,7 @@ def run_report(cfg, start: Optional[dt.date] = None, send_mail: bool = True,
         store.record_report(begin, end, path, to, status, err)
     except Exception:  # noqa: BLE001
         log.exception("记录周报生成结果失败")
-    keep = int((cfg.get("database") or {}).get("retention_days") or 0)
-    if keep > 0:
-        _db_try(cfg, "清理过期数据", store.purge, cfg["spreadsheet"]["sheets"], keep, now.date())
+    purge_old(cfg, store, now.date())
     return path
 
 

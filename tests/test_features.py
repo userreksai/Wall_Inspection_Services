@@ -51,7 +51,11 @@ class MemStore:
     def record_report(self, *a):
         self.reports.append(a)
 
-    def purge(self, *a):
+    def purge(self, sheets, keep, today):
+        self.purged = getattr(self, "purged", []) + [(keep, today)]
+        cutoff = today - dt.timedelta(days=keep)
+        for k in self.rows:
+            self.rows[k] = [r for r in self.rows[k] if r["check_date"] >= cutoff]
         return 0
 
 
@@ -135,6 +139,26 @@ class TestStoreRecords(unittest.TestCase):
         self.assertEqual((rows["old.com"]["is_polluted"], rows["old.com"]["is_walled"]), (1, 0))
         self.assertEqual(st.runs[1]["status"], "ok")
         self.assertEqual(st.runs[1]["domains"], 3)
+
+    def test_retention_60_days_once_per_day(self):
+        cfg = load_cfg()
+        self.assertEqual(main.retention_days(cfg), 60)
+        main._PURGED["date"] = None
+        st = MemStore()
+        today = dt.datetime.now(main.tz(cfg)).date()
+        st.rows["VTY"] = [rec(1, "old.com")]
+        st.rows["VTY"][0]["check_date"] = today - dt.timedelta(days=61)
+        lark = FakeLark({"VTY": [["域名"], ["ok.com"]]})
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"], store=st)
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"], store=st)
+        self.assertEqual(st.purged, [(60, today)])                # 每天只清理一次
+        self.assertEqual({r["domain"] for r in st.rows["VTY"]}, {"ok.com"})
+        cfg["database"]["retention_days"] = 0
+        main._PURGED["date"] = None
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"], store=st)
+        self.assertEqual(len(st.purged), 1)                       # 0 = 永久保留
 
     def test_db_error_does_not_block(self):
         cfg = load_cfg()
@@ -285,6 +309,10 @@ class TestMySQL(unittest.TestCase):
         self.assertEqual(tables["VTY"], "sheet_vty")
         self.assertEqual(self.st._query("SELECT status FROM check_runs")[0]["status"], "ok")
         self.assertEqual(self.st.abnormal_before(vty, today + dt.timedelta(days=1)), {"bad-wall.com"})
+        old = dict(rows[0], check_date=today - dt.timedelta(days=61))
+        self.st.insert_rows(vty, "", [old])
+        self.st.purge(cfg["spreadsheet"]["sheets"], 60, today)
+        self.assertEqual(len(self.st.fetch_rows(vty, today - dt.timedelta(days=90), today)), 2)
 
 
 if __name__ == "__main__":

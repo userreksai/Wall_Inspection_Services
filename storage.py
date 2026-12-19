@@ -235,6 +235,7 @@ class Storage:
                    "VALUES (%s,%s,%s,%s,%s,%s)", (start, end, path, mail_to[:1024], status, error or None))
 
     # ---------- 过期清理 ----------
+    # 只删本库里 每个工作表的数据表 / check_runs / weekly_reports 中早于 today-keep_days 的行
     def purge(self, sheets: List[Dict[str, Any]], keep_days: int, today: dt.date) -> int:
         if keep_days <= 0:
             return 0
@@ -245,6 +246,6 @@ class Storage:
                 table = self.ensure_sheet_table(s)
                 n += cur.execute(f"DELETE FROM `{table}` WHERE check_date < %s", (cutoff,))
             cur.execute("DELETE FROM `check_runs` WHERE started_at < %s", (cutoff,))
-        if n:
-            log.info("已清理 %s 之前的检测记录 %d 行", cutoff, n)
+            cur.execute("DELETE FROM `weekly_reports` WHERE period_end < %s", (cutoff,))
+        log.info("已清理 %s 之前的数据：检测明细 %d 行", cutoff, n)
         return n
