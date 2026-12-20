@@ -45,6 +45,13 @@ spreadsheet:
   #   notify_columns  群通知时一并带出的列（有内容才显示），列名取第 1 行表头；不需要写 []
   #   schedule        （可选）这个工作表自己的检测时间/周期，写法同下方全局 schedule，
   #                   只写需要改的项，没写的项沿用全局 schedule；整项不写则完全按全局 schedule 检测
+  #   notify          （可选）这个工作表的检测结果单独发到哪个群，可填：
+  #                     webhook_url     群自定义机器人地址
+  #                     webhook_secret  开了签名校验才填
+  #                     chat_id         或者用应用机器人发，填 oc_ 开头的群 ID
+  #                     title           （可选）通知标题，不写用全局 notify.title
+  #                   写了 webhook_url 或 chat_id 就只发到这里，不再发全局结果群；不写则发全局 notify 的群。
+  #                   多个工作表填同一个群地址时，会合并成一条消息发到这个群
   #   enabled         （可选）false = 暂停检测这个工作表，默认 true
   #   token           （可选）工作表在另一个表格文件里时填那个表格的 token，不写用上面的 spreadsheet.token
   #   db_table        （可选）MySQL 中存这个工作表数据的表名（字母/数字/下划线）。
@@ -66,6 +73,11 @@ spreadsheet:
       domain_column: "A"
       result_column: "B"
       notify_columns: []
+      notify:                         # VTY 的结果单独发到这个群；不需要单独发就删掉整个 notify
+        webhook_url: ""
+        webhook_secret: ""
+        chat_id: ""
+        title: "VTY 被墙/污染检测结果"
       schedule:                       # VTY 单独的检测周期示例：每天 08:00、14:00、20:00
         times: ["08:00", "14:00", "20:00"]
         weekdays: [1, 2, 3, 4, 5, 6, 7]
@@ -76,6 +88,8 @@ spreadsheet:
     #   domain_column: "A"
     #   result_column: "B"
     #   notify_columns: []
+    #   notify:
+    #     webhook_url: ""
     #   schedule:
     #     times: ["10:00"]
 
@@ -104,6 +118,9 @@ schedule:
   run_on_start: false                 # 服务启动时是否立即把所有工作表检测一次
 
 # ---------- 通知 ----------
+# 下面的 webhook_url / chat_id 是“全局结果群”：没有单独配置 notify 的工作表都发到这里。
+# 工作表单独配置了 notify 的，发到它自己的群（见上方 spreadsheet.sheets 的 notify）。
+# send_times、send_results、notify_failed 等其它设置对所有群都生效。
 notify:
   # 方式一：群自定义机器人 webhook（群设置 -> 群机器人 -> 添加自定义机器人）
   webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/xxxxxxxx"
