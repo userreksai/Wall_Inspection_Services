@@ -364,7 +364,7 @@ class TestPerSheetNotify(unittest.TestCase):
         lark = FakeLark({"20261115购买": [["域名"], ["bad-wall.com"]], "20261122购买": [["域名"], ["ok.com"]],
                          "VTY": [["域名"], ["bad-pol.com"]]})
         with mock.patch.object(main, "send_notify",
-                               lambda c, lk, t, lines, target=None: sent.append((target["webhook_url"], t, lines))):
+                               lambda c, lk, t, lines, target=None: sent.append((main.webhooks_of(target)[0][0], t, lines))):
             main.run_once(cfg, lark=lark, client=client())
         self.assertEqual([x[0] for x in sent], ["https://hook/main", "https://hook/vty"])
         main_body = "\n".join(l[0]["text"] for l in sent[0][2])
@@ -388,7 +388,7 @@ class TestPerSheetNotify(unittest.TestCase):
         sent = []
         with mock.patch.object(main, "_send_to", lambda c, lk, target, t, lines: sent.append(target) or True):
             main.flush_pending(cfg)
-        self.assertEqual(sent[0]["chat_id"], "oc_vty")
+        self.assertEqual(main.chats_of(sent[0]), ["oc_vty"])
 
     def test_targets_listing(self):
         cfg = load_cfg()
@@ -396,6 +396,40 @@ class TestPerSheetNotify(unittest.TestCase):
         cfg["spreadsheet"]["sheets"][2]["notify"] = {"webhook_url": "https://hook/22"}
         ts = main.all_result_targets(cfg)
         self.assertEqual(sorted(t["sheets"] for t in ts), [["20261115购买"], ["20261122购买", "VTY"]])
+
+
+class TestMultiWebhook(unittest.TestCase):
+    def test_parse_forms(self):
+        self.assertEqual(main.webhooks_of({"webhook_url": "https://a", "webhook_secret": "s"}), [("https://a", "s")])
+        self.assertEqual(main.webhooks_of({"webhook_url": ["https://a", "", {"url": "https://b", "secret": "x"}],
+                                           "webhook_secret": "s"}), [("https://a", "s"), ("https://b", "x")])
+        self.assertEqual(main.chats_of({"chat_id": ["oc_1", "oc_2", "oc_1"]}), ["oc_1", "oc_2"])
+        self.assertFalse(main._configured({"webhook_url": ["", ""], "chat_id": []}))
+
+    def test_sends_to_all_and_reports_partial_failure(self):
+        calls = []
+
+        def fake_hook(url, title, lines, secret=""):
+            calls.append((url, secret))
+            if url == "https://bad":
+                raise RuntimeError("down")
+        target = {"webhook_url": ["https://a", "https://bad", {"url": "https://c", "secret": "k"}],
+                  "webhook_secret": "s"}
+        with mock.patch.object(main, "send_webhook", fake_hook):
+            with self.assertRaises(main.LarkError) as cm:
+                main._send_to({}, None, target, "t", [])
+        self.assertEqual(calls, [("https://a", "s"), ("https://bad", "s"), ("https://c", "k")])  # 坏的不影响其它
+        self.assertIn("1 个群发送失败", str(cm.exception))
+
+    def test_sheet_multi_hooks_end_to_end(self):
+        cfg = load_cfg()
+        cfg["notify"]["webhook_url"] = "https://main"
+        cfg["spreadsheet"]["sheets"][2]["notify"] = {"webhook_url": ["https://v1", "https://v2"], "webhook_secret": "s"}
+        calls = []
+        lark = FakeLark({"VTY": [["域名"], ["bad-pol.com"]]})
+        with mock.patch.object(main, "send_webhook", lambda url, title, lines, secret="": calls.append((url, secret))):
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
+        self.assertEqual(calls, [("https://v1", "s"), ("https://v2", "s")])
 
 
 @unittest.skipUnless(os.environ.get("WALL_TEST_MYSQL"), "设置 WALL_TEST_MYSQL=user:pass@host:port 才运行")

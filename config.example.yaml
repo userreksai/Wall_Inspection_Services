@@ -46,9 +46,10 @@ spreadsheet:
   #   schedule        （可选）这个工作表自己的检测时间/周期，写法同下方全局 schedule，
   #                   只写需要改的项，没写的项沿用全局 schedule；整项不写则完全按全局 schedule 检测
   #   notify          （可选）这个工作表的检测结果单独发到哪个群，可填：
-  #                     webhook_url     群自定义机器人地址
-  #                     webhook_secret  开了签名校验才填
-  #                     chat_id         或者用应用机器人发，填 oc_ 开头的群 ID
+  #                     webhook_url     群自定义机器人地址；要发多个群写成列表 ["地址1", "地址2"]
+  #                                     各群签名密钥不同时，列表项写成 {url: "地址", secret: "密钥"}
+  #                     webhook_secret  开了签名校验才填（对 webhook_url 里所有字符串地址生效）
+  #                     chat_id         或者用应用机器人发，填 oc_ 开头的群 ID；多个群写成列表 ["oc_1", "oc_2"]
   #                     title           （可选）通知标题，不写用全局 notify.title
   #                   写了 webhook_url 或 chat_id 就只发到这里，不再发全局结果群；不写则发全局 notify 的群。
   #                   多个工作表填同一个群地址时，会合并成一条消息发到这个群
@@ -73,8 +74,11 @@ spreadsheet:
       domain_column: "A"
       result_column: "B"
       notify_columns: []
-      notify:                         # VTY 的结果单独发到这个群；不需要单独发就删掉整个 notify
-        webhook_url: ""
+      notify:                         # VTY 的结果单独发到这些群；不需要单独发就删掉整个 notify
+        webhook_url:                  # 一个或多个群机器人地址，每个群都会收到同样的消息
+          - ""
+          # - ""                      # 第二个群
+          # - {url: "", secret: ""}   # 这个群开了签名校验、密钥和上面不同时这样写
         webhook_secret: ""
         chat_id: ""
         title: "VTY 被墙/污染检测结果"
@@ -123,6 +127,7 @@ schedule:
 # send_times、send_results、notify_failed 等其它设置对所有群都生效。
 notify:
   # 方式一：群自定义机器人 webhook（群设置 -> 群机器人 -> 添加自定义机器人）
+  # 发多个群写成列表：webhook_url: ["地址1", "地址2"]（密钥不同时列表项写 {url: "", secret: ""}）
   webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/xxxxxxxx"
   webhook_secret: ""                  # 自定义机器人开启了“签名校验”时填写
   # 方式二：由上面的应用机器人直接发到群（机器人需在群里），填 oc_ 开头的 chat_id；不用则留空
@@ -143,7 +148,7 @@ notify:
   empty_text: "空"                    # 工作表没有被墙/被污染域名时显示的文字
   # ---- 异常通知群（可选）----
   # 程序出错时（BOCE_KEY 错误、波点不足、IP 未加白名单、Lark 读写表格失败、域名数超上限、检测中断等）
-  # 单独发到这个群。webhook_url / chat_id 填一个或都填，写法同上。
+  # 单独发到这个群。webhook_url / chat_id 填一个或都填，写法同上（同样可以写成列表发多个群）。
   # 结果通知群只发检测结果，异常只发到这里；不配置则异常只写日志，不推送到任何群
   error:
     webhook_url: ""

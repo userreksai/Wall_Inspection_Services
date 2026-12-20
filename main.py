@@ -281,21 +281,60 @@ def build_notification(cfg, sheets: List[SheetData], res: Dict[str, Dict[str, Ch
     return title, [[{"tag": "text", "text": ln}] for ln in lines], text
 
 
+def webhooks_of(target: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """webhook_url 可写一个字符串，也可写列表；列表里每项可以是地址字符串，或 {url: ..., secret: ...}。
+    字符串项使用同级的 webhook_secret。返回 [(url, secret)]，跳过空的和模板占位地址。"""
+    raw = target.get("webhook_url") or []
+    default_secret = str(target.get("webhook_secret") or "")
+    items = raw if isinstance(raw, list) else [raw]
+    out: List[Tuple[str, str]] = []
+    for it in items:
+        if isinstance(it, dict):
+            url, secret = str(it.get("url") or it.get("webhook_url") or ""), str(it.get("secret") or it.get("webhook_secret") or "")
+        else:
+            url, secret = str(it or ""), default_secret
+        url = url.strip()
+        if url and "xxxxxxxx" not in url and (url, secret) not in out:
+            out.append((url, secret))
+    return out
+
+
+def chats_of(target: Dict[str, Any]) -> List[str]:
+    raw = target.get("chat_id") or []
+    items = raw if isinstance(raw, list) else [raw]
+    out: List[str] = []
+    for c in items:
+        c = str(c or "").strip()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
 def _configured(target: Dict[str, Any]) -> bool:
-    url = target.get("webhook_url") or ""
-    return bool((url and "xxxxxxxx" not in url) or target.get("chat_id"))
+    return bool(webhooks_of(target) or chats_of(target))
 
 
 def _send_to(cfg, lark: Optional[LarkAPI], target: Dict[str, Any], title: str,
              lines: List[List[Dict[str, Any]]]) -> bool:
+    """发到 target 里配置的所有 webhook 和 chat_id。某一个失败不影响其它，全部发完后再报错。"""
     sent = False
-    url = target.get("webhook_url") or ""
-    if url and "xxxxxxxx" not in url:
-        send_webhook(url, title, lines, target.get("webhook_secret") or "")
-        sent = True
-    if target.get("chat_id"):
-        (lark or make_lark(cfg)).send_post(target["chat_id"], title, lines)
-        sent = True
+    errors: List[str] = []
+    for url, secret in webhooks_of(target):
+        try:
+            send_webhook(url, title, lines, secret)
+            sent = True
+        except Exception as e:  # noqa: BLE001
+            log.error("webhook …%s 发送失败：%s", url[-12:], e)
+            errors.append(f"webhook …{url[-12:]}: {e}")
+    for chat in chats_of(target):
+        try:
+            (lark or make_lark(cfg)).send_post(chat, title, lines)
+            sent = True
+        except Exception as e:  # noqa: BLE001
+            log.error("群 %s 发送失败：%s", chat, e)
+            errors.append(f"{chat}: {e}")
+    if errors:
+        raise LarkError(f"{len(errors)} 个群发送失败（其余已发送）：" + "；".join(errors))
     return sent
 
 
@@ -303,19 +342,24 @@ def sheet_target(cfg, sconf: Dict[str, Any]) -> Dict[str, Any]:
     """工作表的结果通知发到哪个群：工作表里写了 notify（webhook_url 或 chat_id）就只发到那里，否则发全局结果群。"""
     own = sconf.get("notify") or {}
     if _configured(own):
-        return {"webhook_url": own.get("webhook_url") or "", "webhook_secret": own.get("webhook_secret") or "",
-                "chat_id": own.get("chat_id") or "", "title": own.get("title") or cfg["notify"].get("title") or ""}
+        return {"webhook_url": [{"url": u, "secret": sec} for u, sec in webhooks_of(own)],
+                "chat_id": chats_of(own), "title": own.get("title") or cfg["notify"].get("title") or ""}
     g = cfg["notify"]
-    return {"webhook_url": g.get("webhook_url") or "", "webhook_secret": g.get("webhook_secret") or "",
-            "chat_id": g.get("chat_id") or "", "title": g.get("title") or ""}
+    return {"webhook_url": [{"url": u, "secret": sec} for u, sec in webhooks_of(g)],
+            "chat_id": chats_of(g), "title": g.get("title") or ""}
 
 
-def _target_key(t: Dict[str, Any]) -> Tuple[str, str]:
-    return (t.get("webhook_url") or "", t.get("chat_id") or "")
+def _target_key(t: Dict[str, Any]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    return (tuple(sorted(u for u, _ in webhooks_of(t))), tuple(sorted(chats_of(t))))
+
+
+def _target_desc(t: Dict[str, Any]) -> str:
+    parts = [f"webhook…{u[-12:]}" for u, _ in webhooks_of(t)] + chats_of(t)
+    return "、".join(parts) or "未配置"
 
 
 def all_result_targets(cfg) -> List[Dict[str, Any]]:
-    out: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    out: Dict[Any, Dict[str, Any]] = {}
     for s in select_sheets(cfg):
         t = sheet_target(cfg, s)
         out.setdefault(_target_key(t), dict(t, sheets=[]))["sheets"].append(s["name"])
@@ -664,7 +708,7 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
 
     _stage("发送结果通知")
     # 按通知群分组：工作表单独配置了 notify 的发到自己的群，其余的合在一条发到全局结果群
-    groups: Dict[Tuple[str, str], Tuple[Dict[str, Any], List[SheetData]]] = {}
+    groups: Dict[Any, Tuple[Dict[str, Any], List[SheetData]]] = {}
     for sd in sheets:
         t = sheet_target(cfg, sd.conf)
         groups.setdefault(_target_key(t), (t, []))[1].append(sd)
@@ -672,8 +716,7 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
     for target, group in groups.values():
         title, lines, text = build_notification(cfg, group, res, now, target.get("title") or "")
         texts_out.append(text)
-        where = target.get("webhook_url") or target.get("chat_id") or "（未配置）"
-        log.info("通知内容（%s -> %s）：\n%s\n%s", ",".join(sd.name for sd in group), where[-12:], title, text)
+        log.info("通知内容（%s -> %s）：\n%s\n%s", ",".join(sd.name for sd in group), _target_desc(target), title, text)
         if notify and cfg["notify"].get("send_results", True):
             if notify_times(cfg) and not notify_now:
                 queue_notify(cfg, title, lines, target)
@@ -852,8 +895,7 @@ def show_schedule(cfg) -> None:
     else:
         print("周报: 未启用（需要 report.enabled 和 database.enabled 都为 true）")
     for t in all_result_targets(cfg):
-        where = (t["webhook_url"][-16:] if t["webhook_url"] else "") or t["chat_id"] or "未配置"
-        print(f"结果通知群 …{where}: {'、'.join(t['sheets'])}")
+        print(f"结果通知群 [{_target_desc(t)}]: {'、'.join(t['sheets'])}")
     if notify_times(cfg):
         print(f"结果通知: 检测完暂存，每天 {notify_times(cfg)} 统一发送，下次 {next_notify(cfg, now):%Y-%m-%d %H:%M}"
               f"（当前待发 {len(_load_pending(cfg))} 条）")
