@@ -93,6 +93,7 @@ class BoceClient:
                  no_resource_retry_delay: float = 60,
                  retry_on_network_error: bool = False,
                  no_result_retries: int = 1, no_result_retry_delay: float = 30,
+                 confirm_bad: bool = False, confirm_delay: float = 60,
                  sleep: Callable[[float], None] = time.sleep,
                  session: Optional[requests.Session] = None):
         if not key or key.startswith("xxx"):
@@ -107,6 +108,8 @@ class BoceClient:
         self.retry_on_network_error = retry_on_network_error
         self.no_result_retries = max(0, int(no_result_retries))
         self.no_result_retry_delay = float(no_result_retry_delay)
+        self.confirm_bad = bool(confirm_bad)
+        self.confirm_delay = float(confirm_delay)
         self._sleep = sleep
         self._last = 0.0
         self.s = session or requests.Session()
@@ -152,6 +155,7 @@ class BoceClient:
             log.warning("boce %s 请求失败：%s", kind, e)
             return {h: CheckResult(None, "请求失败") for h in hosts}
         code = data.get("error_code")
+        log.info("boce %s 返回：error_code=%s data=%s", kind, code, data.get("data"))  # 原始返回，便于核对误报
         if code == 0:
             payload = data.get("data")
             if isinstance(payload, list):  # 兼容文档中写的“数组”格式
@@ -201,6 +205,27 @@ class BoceClient:
                 return True
             return self.retry_on_network_error and r.error in ("检测超时", "请求失败")
         self._retry(kind, results, missing, self.no_result_retries, self.no_result_retry_delay, "未拿到结果")
+
+        # 复核：判为 被墙/疑似被墙/被污染 的域名，等一会儿再单独测一次，以复核结果为准，减少偶发误报。
+        # 复核没拿到结果（超时等）时保留第一次的结论。只对异常域名多扣一次波点。
+        if self.confirm_bad:
+            bad = [h for h, r in results.items() if r.is_bad(kind)]
+            if bad:
+                log.info("%s：%d 个域名判为异常，%ss 后复核：%s", KIND_NAME[kind], len(bad), self.confirm_delay,
+                         ",".join(bad))
+                self._sleep(self.confirm_delay)
+                again: Dict[str, CheckResult] = {}
+                for i in range(0, len(bad), self.batch_size):
+                    again.update(self._call(kind, bad[i:i + self.batch_size]))
+                for h in bad:
+                    r2 = again.get(h)
+                    if r2 is None or r2.code is None:
+                        log.info("%s 复核 %s 未拿到结果，保留首次结论：%s", KIND_NAME[kind], h, results[h].text(kind))
+                        continue
+                    if r2.code != results[h].code:
+                        log.warning("%s 复核 %s：首次 %s，复核 %s，以复核为准", KIND_NAME[kind], h,
+                                    results[h].text(kind), r2.text(kind))
+                    results[h] = r2
         return results
 
     def _retry(self, kind: str, results: Dict[str, CheckResult], need: Callable[[CheckResult], bool],

@@ -18,6 +18,9 @@ boce:
   retry_on_network_error: false       # 超时/断网的域名是否也按上面两项等待后重试。默认不重试：请求可能已被受理并扣费
   no_resource_retries: 1              # 被墙检测返回“暂无资源(3)”时，单独重试这些域名的次数
   no_resource_retry_delay: 60         # 上面重试前等待的秒数
+  confirm_bad: true                   # 复核：判为 被墙/疑似被墙/被污染 的域名，等 confirm_delay 秒后再单独测一次，
+                                      # 以复核结果为准（复核没拿到结果则保留首次结论），减少偶发误报。异常域名多扣一次波点
+  confirm_delay: 60                   # 复核前等待的秒数
   # ---- 额度保护 ----
   check_balance: true                 # 每轮开始前查询波点，不够本轮消耗就不检测并发通知
   points_per_domain: 10               # 每个域名每项检测消耗的波点（官网价格：10 波点/域名/次）

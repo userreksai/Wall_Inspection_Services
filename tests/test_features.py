@@ -432,6 +432,39 @@ class TestMultiWebhook(unittest.TestCase):
         self.assertEqual(calls, [("https://v1", "s"), ("https://v2", "s")])
 
 
+class TestConfirmBad(unittest.TestCase):
+    def test_false_positive_cleared_by_recheck(self):
+        sess, sleeps = FakeSession(wall_override={"x.vip": [1, 0], "y.vip": [1, 1]}), []
+        c = boce.BoceClient("k", sleep=sleeps.append, session=sess, min_interval_seconds=0,
+                            confirm_bad=True, confirm_delay=60)
+        r = c.check(boce.WALL, ["x.vip", "y.vip", "ok.vip"])
+        self.assertEqual(r["x.vip"].text(boce.WALL), "正常")      # 复核正常 -> 不算被墙
+        self.assertEqual(r["y.vip"].text(boce.WALL), "被墙")      # 两次都被墙 -> 被墙
+        self.assertEqual(sess.calls[-1][1]["host"], "x.vip,y.vip")  # 只复核异常的
+        self.assertIn(60, sleeps)
+
+    def test_recheck_timeout_keeps_first(self):
+        class S(FakeSession):
+            n = 0
+
+            def get(self, url, params=None, timeout=None):
+                S.n += 1
+                if S.n == 2:
+                    self.calls.append(url)
+                    raise __import__("requests").Timeout("t")
+                return super().get(url, params, timeout)
+        c = boce.BoceClient("k", sleep=lambda s: None, session=S(), confirm_bad=True)
+        r = c.check(boce.POLLUTE, ["bad-pol.com"])
+        self.assertEqual(r["bad-pol.com"].text(boce.POLLUTE), "被污染")
+
+    def test_config_enables_confirm(self):
+        cfg = load_cfg()
+        c = main.make_boce(cfg)
+        self.assertTrue(c.confirm_bad)
+        cfg["boce"]["confirm_bad"] = False
+        self.assertFalse(main.make_boce(cfg).confirm_bad)
+
+
 @unittest.skipUnless(os.environ.get("WALL_TEST_MYSQL"), "设置 WALL_TEST_MYSQL=user:pass@host:port 才运行")
 class TestMySQL(unittest.TestCase):
     DB = "wall_inspection_unittest"

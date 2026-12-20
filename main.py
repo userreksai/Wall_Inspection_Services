@@ -482,6 +482,8 @@ def make_boce(cfg) -> BoceClient:
         retry_on_network_error=bool(b.get("retry_on_network_error", False)),
         no_result_retries=int(b.get("no_result_retries", 1)),
         no_result_retry_delay=float(b.get("no_result_retry_delay", 30)),
+        confirm_bad=bool(b.get("confirm_bad", True)),
+        confirm_delay=float(b.get("confirm_delay", 60)),
     )
 
 
