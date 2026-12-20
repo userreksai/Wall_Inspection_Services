@@ -319,7 +319,7 @@ class TestDeferredNotify(unittest.TestCase):
         cfg = self.cfg
         sent = []
         lark = FakeLark({"VTY": [["域名"], ["bad-wall.com"]]})
-        with mock.patch.object(main, "send_notify", lambda c, lk, t, lines: sent.append(t)):
+        with mock.patch.object(main, "send_notify", lambda c, lk, t, lines, target=None: sent.append(t)):
             main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
             main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
             self.assertEqual(sent, [])                              # 检测完不立即发
@@ -335,7 +335,7 @@ class TestDeferredNotify(unittest.TestCase):
         main._save_pending(cfg, [{"title": "a", "lines": []}, {"title": "b", "lines": []}])
         calls = []
 
-        def fail_second(c, lk, t, lines):
+        def fail_second(c, lk, t, lines, target=None):
             calls.append(t)
             if t == "b":
                 raise RuntimeError("webhook down")
@@ -352,6 +352,50 @@ class TestDeferredNotify(unittest.TestCase):
         jobs = main.initial_jobs(cfg, now)
         self.assertEqual(jobs["notify"], dt.datetime(2026, 12, 20, 10, 0, tzinfo=z))
         self.assertEqual(jobs["sheet:20261115购买"], dt.datetime(2026, 12, 20, 4, 0, tzinfo=z))
+
+
+class TestPerSheetNotify(unittest.TestCase):
+    def test_sheets_go_to_own_groups(self):
+        cfg = load_cfg()
+        cfg["notify"]["webhook_url"] = "https://hook/main"
+        sheets = cfg["spreadsheet"]["sheets"]
+        sheets[2]["notify"] = {"webhook_url": "https://hook/vty", "title": "VTY 检测"}
+        sent = []
+        lark = FakeLark({"20261115购买": [["域名"], ["bad-wall.com"]], "20261122购买": [["域名"], ["ok.com"]],
+                         "VTY": [["域名"], ["bad-pol.com"]]})
+        with mock.patch.object(main, "send_notify",
+                               lambda c, lk, t, lines, target=None: sent.append((target["webhook_url"], t, lines))):
+            main.run_once(cfg, lark=lark, client=client())
+        self.assertEqual([x[0] for x in sent], ["https://hook/main", "https://hook/vty"])
+        main_body = "\n".join(l[0]["text"] for l in sent[0][2])
+        vty_body = "\n".join(l[0]["text"] for l in sent[1][2])
+        self.assertIn("【20261115购买】异常 1 个", main_body)
+        self.assertIn("【20261122购买】空", main_body)
+        self.assertNotIn("VTY", main_body)
+        self.assertIn("【VTY】异常 1 个", vty_body)
+        self.assertNotIn("20261115购买", vty_body)
+        self.assertTrue(sent[1][1].startswith("VTY 检测 "))
+        self.assertTrue(sent[0][1].startswith("被墙/污染检测结果 "))
+
+    def test_queued_keeps_target(self):
+        cfg = load_cfg()
+        cfg["notify"]["send_times"] = ["10:00"]
+        cfg["notify"]["pending_file"] = os.path.join(tempfile.mkdtemp(), "p.json")
+        cfg["spreadsheet"]["sheets"][2]["notify"] = {"chat_id": "oc_vty"}
+        lark = FakeLark({"VTY": [["域名"], ["bad-pol.com"]]})
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
+        sent = []
+        with mock.patch.object(main, "_send_to", lambda c, lk, target, t, lines: sent.append(target) or True):
+            main.flush_pending(cfg)
+        self.assertEqual(sent[0]["chat_id"], "oc_vty")
+
+    def test_targets_listing(self):
+        cfg = load_cfg()
+        cfg["spreadsheet"]["sheets"][1]["notify"] = {"webhook_url": "https://hook/22"}
+        cfg["spreadsheet"]["sheets"][2]["notify"] = {"webhook_url": "https://hook/22"}
+        ts = main.all_result_targets(cfg)
+        self.assertEqual(sorted(t["sheets"] for t in ts), [["20261115购买"], ["20261122购买", "VTY"]])
 
 
 @unittest.skipUnless(os.environ.get("WALL_TEST_MYSQL"), "设置 WALL_TEST_MYSQL=user:pass@host:port 才运行")

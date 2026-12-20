@@ -190,6 +190,26 @@ spreadsheet:
 - `enabled: false` 可暂停某个工作表；`python main.py --show-schedule` 查看每个工作表下次检测时间。
 - 手动只测某个工作表：`python main.py --once --sheet VTY`（`--dry-run --sheet VTY` 先看读到的域名）。
 
+### 每个工作表发到不同的群
+
+在工作表里写 `notify`，这个工作表的结果就只发到这个群；没写的工作表发全局 `notify` 的结果群。
+多个工作表填同一个群地址时合并成一条消息。
+
+```yaml
+spreadsheet:
+  sheets:
+    - name: "VTY"
+      domain_column: "A"
+      result_column: "B"
+      notify:
+        webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/vty-group"
+        webhook_secret: ""
+        chat_id: ""                   # 或者填 oc_ 开头的群 ID，由应用机器人发
+        title: "VTY 被墙/污染检测结果"  # 可选
+```
+
+`--test-result-notify` 会给每个结果群各发一条测试消息（写明本群接收哪些工作表），`--show-schedule` 会列出每个群对应的工作表。
+
 ### 检测时间和通知发送时间分开
 
 ```yaml

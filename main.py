@@ -79,6 +79,8 @@ def load_config(path: str) -> Dict[str, Any]:
         s["notify_columns"] = list(s.get("notify_columns") or [])
         for c in [s["domain_column"], s["result_column"], *s["notify_columns"]]:
             col_index(str(c))  # 校验列名
+        if s.get("notify") is not None and not isinstance(s["notify"], dict):
+            raise SystemExit(f"工作表 {s['name']} 的 notify 必须是一组配置（webhook_url / webhook_secret / chat_id / title）")
         if s.get("schedule") is not None and not isinstance(s["schedule"], dict):
             raise SystemExit(f"工作表 {s['name']} 的 schedule 必须是一组配置（times / weekdays / interval_minutes）")
         try:
@@ -215,11 +217,11 @@ def status_words(wall: Optional[CheckResult], pol: Optional[CheckResult]) -> Lis
 
 
 def build_notification(cfg, sheets: List[SheetData], res: Dict[str, Dict[str, CheckResult]],
-                       now: dt.datetime) -> Tuple[str, List[List[Dict[str, Any]]], str]:
+                       now: dt.datetime, title_text: str = "") -> Tuple[str, List[List[Dict[str, Any]]], str]:
     ncfg = cfg["notify"]
     empty = ncfg.get("empty_text", "空")
     checks = cfg["boce"]["checks"]
-    title = f"{ncfg.get('title') or '被墙/污染检测结果'} {now:%Y-%m-%d %H:%M}"
+    title = f"{title_text or ncfg.get('title') or '被墙/污染检测结果'} {now:%Y-%m-%d %H:%M}"
     lines: List[str] = []
     total_bad = 0
     for sd in sheets:
@@ -297,6 +299,29 @@ def _send_to(cfg, lark: Optional[LarkAPI], target: Dict[str, Any], title: str,
     return sent
 
 
+def sheet_target(cfg, sconf: Dict[str, Any]) -> Dict[str, Any]:
+    """工作表的结果通知发到哪个群：工作表里写了 notify（webhook_url 或 chat_id）就只发到那里，否则发全局结果群。"""
+    own = sconf.get("notify") or {}
+    if _configured(own):
+        return {"webhook_url": own.get("webhook_url") or "", "webhook_secret": own.get("webhook_secret") or "",
+                "chat_id": own.get("chat_id") or "", "title": own.get("title") or cfg["notify"].get("title") or ""}
+    g = cfg["notify"]
+    return {"webhook_url": g.get("webhook_url") or "", "webhook_secret": g.get("webhook_secret") or "",
+            "chat_id": g.get("chat_id") or "", "title": g.get("title") or ""}
+
+
+def _target_key(t: Dict[str, Any]) -> Tuple[str, str]:
+    return (t.get("webhook_url") or "", t.get("chat_id") or "")
+
+
+def all_result_targets(cfg) -> List[Dict[str, Any]]:
+    out: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for s in select_sheets(cfg):
+        t = sheet_target(cfg, s)
+        out.setdefault(_target_key(t), dict(t, sheets=[]))["sheets"].append(s["name"])
+    return list(out.values())
+
+
 def notify_times(cfg) -> List[str]:
     """notify.send_times 不为空时，检测结果先存起来，到这些时间点统一发到结果群。"""
     return [str(t) for t in (cfg["notify"].get("send_times") or []) if str(t).strip()]
@@ -326,10 +351,11 @@ def _save_pending(cfg, items: List[Dict[str, Any]]) -> None:
     os.replace(tmp, p)
 
 
-def queue_notify(cfg, title: str, lines: List[List[Dict[str, Any]]]) -> None:
+def queue_notify(cfg, title: str, lines: List[List[Dict[str, Any]]],
+                 target: Optional[Dict[str, Any]] = None) -> None:
     """结果通知先存到 pending 文件（服务重启也不会丢），到 notify.send_times 再发。"""
     items = _load_pending(cfg)
-    items.append({"title": title, "lines": lines})
+    items.append({"title": title, "lines": lines, "target": target})
     _save_pending(cfg, items)
     log.info("结果通知已暂存，将在 %s 发送（当前待发 %d 条）", "/".join(notify_times(cfg)), len(items))
 
@@ -340,7 +366,7 @@ def flush_pending(cfg, lark: Optional[LarkAPI] = None) -> int:
     sent = 0
     try:
         for it in items:
-            send_notify(cfg, lark, it["title"], it["lines"])
+            send_notify(cfg, lark, it["title"], it["lines"], it.get("target"))
             sent += 1
     finally:
         _save_pending(cfg, items[sent:])
@@ -357,10 +383,11 @@ def safe_flush(cfg) -> None:
         notify_error(cfg, f"{type(e).__name__}: {e}", "定时发送结果通知")
 
 
-def send_notify(cfg, lark: Optional[LarkAPI], title: str, lines: List[List[Dict[str, Any]]]) -> None:
-    """检测结果 -> 结果通知群（notify.webhook_url / notify.chat_id）"""
-    if not _send_to(cfg, lark, cfg["notify"], title, lines):
-        log.warning("notify.webhook_url 和 notify.chat_id 都没配置，未发送通知")
+def send_notify(cfg, lark: Optional[LarkAPI], title: str, lines: List[List[Dict[str, Any]]],
+                target: Optional[Dict[str, Any]] = None) -> None:
+    """检测结果 -> 结果通知群（target 为空时用全局 notify.webhook_url / notify.chat_id）"""
+    if not _send_to(cfg, lark, target or cfg["notify"], title, lines):
+        log.warning("结果通知群的 webhook_url 和 chat_id 都没配置，未发送通知：%s", title)
 
 
 def error_target(cfg) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -636,16 +663,26 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
         purge_old(cfg, store, now.date())
 
     _stage("发送结果通知")
-    title, lines, text = build_notification(cfg, sheets, res, now)
-    log.info("通知内容：\n%s\n%s", title, text)
-    if notify and cfg["notify"].get("send_results", True):
-        if notify_times(cfg) and not notify_now:
-            queue_notify(cfg, title, lines)
-        else:
-            send_notify(cfg, lark, title, lines)
-            log.info("结果通知已发送")
-    else:
+    # 按通知群分组：工作表单独配置了 notify 的发到自己的群，其余的合在一条发到全局结果群
+    groups: Dict[Tuple[str, str], Tuple[Dict[str, Any], List[SheetData]]] = {}
+    for sd in sheets:
+        t = sheet_target(cfg, sd.conf)
+        groups.setdefault(_target_key(t), (t, []))[1].append(sd)
+    texts_out = []
+    for target, group in groups.values():
+        title, lines, text = build_notification(cfg, group, res, now, target.get("title") or "")
+        texts_out.append(text)
+        where = target.get("webhook_url") or target.get("chat_id") or "（未配置）"
+        log.info("通知内容（%s -> %s）：\n%s\n%s", ",".join(sd.name for sd in group), where[-12:], title, text)
+        if notify and cfg["notify"].get("send_results", True):
+            if notify_times(cfg) and not notify_now:
+                queue_notify(cfg, title, lines, target)
+            else:
+                send_notify(cfg, lark, title, lines, target)
+                log.info("结果通知已发送：%s", ",".join(sd.name for sd in group))
+    if not (notify and cfg["notify"].get("send_results", True)):
         log.info("结果通知未发送（--no-notify 或 notify.send_results=false），内容见上方日志")
+    text = "\n\n".join(texts_out)
     if store is not None and run_id:
         _db_try(cfg, "更新检测批次", store.finish_run, run_id, "ok", client.calls,
                 finished=dt.datetime.now(tz(cfg)))
@@ -814,6 +851,9 @@ def show_schedule(cfg) -> None:
               f"下次 {next_report(cfg, now):%Y-%m-%d %H:%M}")
     else:
         print("周报: 未启用（需要 report.enabled 和 database.enabled 都为 true）")
+    for t in all_result_targets(cfg):
+        where = (t["webhook_url"][-16:] if t["webhook_url"] else "") or t["chat_id"] or "未配置"
+        print(f"结果通知群 …{where}: {'、'.join(t['sheets'])}")
     if notify_times(cfg):
         print(f"结果通知: 检测完暂存，每天 {notify_times(cfg)} 统一发送，下次 {next_notify(cfg, now):%Y-%m-%d %H:%M}"
               f"（当前待发 {len(_load_pending(cfg))} 条）")
@@ -915,8 +955,11 @@ def main() -> None:
         print(run_report(cfg, start=start, send_mail=not a.no_mail))
         return
     if a.test_result_notify:
-        send_notify(cfg, None, "被墙/污染检测 测试通知", [[{"tag": "text", "text": "结果通知群配置正常 ✅"}]])
-        print("结果通知群：已发送")
+        for t in all_result_targets(cfg):
+            names = "、".join(t["sheets"])
+            send_notify(cfg, None, "被墙/污染检测 测试通知",
+                        [[{"tag": "text", "text": f"结果通知群配置正常 ✅ 本群接收：{names}"}]], t)
+            print(f"结果通知群（{names}）：已发送")
         return
     if a.test_notify:
         target, where = error_target(cfg)

@@ -185,7 +185,7 @@ class TestRun(unittest.TestCase):
         sess = FakeSession()
         client = boce.BoceClient("k", sleep=lambda s: None, session=sess)
         sent = []
-        with mock.patch.object(main, "send_notify", lambda cfg, lk, t, lines: sent.append((t, lines))):
+        with mock.patch.object(main, "send_notify", lambda cfg, lk, t, lines, target=None: sent.append((t, lines))):
             text = main.run_once(cfg, lark=lark, client=client)
 
         # 去重：bad-wall.com / ok.com / bad-pol.com 共 3 个域名，2 项检测 -> 2 次请求 + 1 次余额
