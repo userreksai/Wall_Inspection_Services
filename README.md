@@ -208,6 +208,20 @@ spreadsheet:
         title: "VTY 被墙/污染检测结果"  # 可选
 ```
 
+一个工作表要发到多个群时，`webhook_url`（和 `chat_id`）写成列表，每个群收到同样的消息；某个群发送失败不影响其它群，失败的会发异常通知：
+
+```yaml
+      notify:
+        webhook_url:
+          - "https://open.larksuite.com/open-apis/bot/v2/hook/group-a"
+          - "https://open.larksuite.com/open-apis/bot/v2/hook/group-b"
+          - {url: "https://open.larksuite.com/open-apis/bot/v2/hook/group-c", secret: "C群的签名密钥"}
+        webhook_secret: ""            # 对上面字符串写法的地址生效
+        chat_id: ["oc_xxx", "oc_yyy"] # 也可以是列表
+```
+
+全局 `notify` 和异常群 `notify.error` 也支持同样的列表写法。
+
 `--test-result-notify` 会给每个结果群各发一条测试消息（写明本群接收哪些工作表），`--show-schedule` 会列出每个群对应的工作表。
 
 ### 检测时间和通知发送时间分开
