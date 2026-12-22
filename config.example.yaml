@@ -55,9 +55,16 @@ spreadsheet:
   #                   多个工作表填同一个群地址时，会合并成一条消息发到这个群
   #   enabled         （可选）false = 暂停检测这个工作表，默认 true
   #   token           （可选）工作表在另一个表格文件里时填那个表格的 token，不写用上面的 spreadsheet.token
-  #   db_table        （可选）MySQL 中存这个工作表数据的表名（字母/数字/下划线）。
-  #                   不写自动生成：VTY -> sheet_vty；含中文的名字加哈希，如 20261115购买 -> sheet_20261115_xxxxxx
-  #                   改了工作表名称但想继续用原来的历史数据时，把 db_table 固定写成原来的表名
+  #   db_table        （可选，一般不用写）固定使用 MySQL 里的哪张表（字母/数字/下划线）。写了就一直用它，不会自动改名。
+  #                   不写时自动管理：按 Lark 工作表名称生成表名（VTY -> sheet_vty；含中文的加哈希，如 20261115购买 -> sheet_20261115_xxxxxx），
+  #                   并按工作表 ID 绑定：Lark 里改名后数据表自动改成新名字对应的表名，历史数据跟着走
+  #   sheet_id        （可选，一般不用写）固定对应 Lark 里哪个工作表（工作表 ID，用 python main.py --list-sheets 查看）
+  #
+  # 工作表改名 / 新增 / 删除：
+  #   程序记住每个工作表的 ID（保存在 sheet_state_file），Lark 里改名后照常检测、回写，MySQL 表也跟着改名，
+  #   在异常通知群提醒一次；config 里的 name 改不改都可以。
+  #   Lark 里新增、但这里没配置的工作表：只提醒一次，不自动检测（不知道哪列是域名、哪列写结果）。
+  #   Lark 里删除的工作表：跳过并提醒一次，同一轮的其它工作表照常检测，MySQL 里的历史数据保留。
   sheets:
     - name: "20261115购买"
       domain_column: "A"
@@ -215,3 +222,4 @@ mail:
 
 log_file: "wall_inspection.log"       # 日志文件（10MB 轮转，保留 5 个）
 lock_file: "wall_inspection.lock"     # 防止定时任务与手动执行同时跑，重复扣费
+sheet_state_file: "sheet_ids.json"    # 记录每个工作表对应的 Lark 工作表 ID（改名跟随用），不要删除

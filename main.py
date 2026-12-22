@@ -81,6 +81,8 @@ def load_config(path: str) -> Dict[str, Any]:
             col_index(str(c))  # 校验列名
         if s.get("notify") is not None and not isinstance(s["notify"], dict):
             raise SystemExit(f"工作表 {s['name']} 的 notify 必须是一组配置（webhook_url / webhook_secret / chat_id / title）")
+        if s.get("sheet_id") is not None:
+            s["sheet_id"] = str(s["sheet_id"]).strip()
         if s.get("schedule") is not None and not isinstance(s["schedule"], dict):
             raise SystemExit(f"工作表 {s['name']} 的 schedule 必须是一组配置（times / weekdays / interval_minutes）")
         try:
@@ -161,15 +163,118 @@ class SheetData:
     sheet_id: str
     rows: List[Row]
     token: str = ""
+    title: str = ""                  # Lark 里当前的工作表名称（改名后可能和 config 的 name 不同）
 
     @property
     def name(self) -> str:
         return self.conf["name"]
 
 
+class SheetNotFound(LarkError):
+    pass
+
+
+SHEET_NOTICES: List[str] = []     # 本轮发现的工作表变化（改名 / 删除 / 新增），由 safe_run 发到异常通知群
+
+
+def _norm(s: Any) -> str:
+    return "".join(str(s or "").split())
+
+
+def sheet_state_path(cfg) -> str:
+    return resolve_path(cfg.get("sheet_state_file") or "sheet_ids.json")
+
+
+def load_sheet_state(cfg) -> Dict[str, Any]:
+    """本地记录：config 里每个工作表对应的 Lark 工作表 ID 和上次看到的名称，以及已提醒过的未配置工作表。"""
+    p = sheet_state_path(cfg)
+    st: Dict[str, Any] = {}
+    if os.path.exists(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                st = json.load(f) or {}
+        except Exception:  # noqa: BLE001
+            log.exception("读取 %s 失败，按空记录处理", p)
+    st.setdefault("sheets", {})
+    st.setdefault("known", {})
+    return st
+
+
+def save_sheet_state(cfg, st: Dict[str, Any]) -> None:
+    p = sheet_state_path(cfg)
+    try:
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+    except Exception:  # noqa: BLE001
+        log.exception("保存 %s 失败", p)
+
+
+def _lark_sheets(lark: LarkAPI, token: str, cache: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    if token not in cache:
+        cache[token] = lark.list_sheets(token)
+    return cache[token]
+
+
+def locate_sheet(lark: LarkAPI, token: str, sconf: Dict[str, Any], state: Dict[str, Any],
+                 cache: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
+    """按工作表 ID 找工作表，改名后照样找得到：
+    config 写了 sheet_id 用它；否则用上次记下的 ID；都没有（首次）时按名称找，找到后记下 ID。"""
+    sheets = _lark_sheets(lark, token, cache)
+    by_id = {str(x.get("sheet_id")): x for x in sheets}
+    name = sconf["name"]
+    key = f"{token}|{name}"
+    rec = state["sheets"].get(key) or {}
+    fixed = str(sconf.get("sheet_id") or "").strip()
+    want = fixed or rec.get("sheet_id")
+    sh = by_id.get(want) if want else None
+    names = ", ".join(x.get("title", "") for x in sheets)
+    if sh is None and fixed:
+        raise SheetNotFound(f"工作表 “{name}” 配置的 sheet_id={fixed} 在表格中不存在（可能已被删除）。现有工作表: {names}")
+    if sh is None:
+        sh = next((x for x in sheets if _norm(x.get("title")) == _norm(name)), None)
+    if sh is None:
+        gone = f"（之前对应的工作表 ID {want} 已不存在，可能已被删除）" if want else ""
+        if not rec.get("missing"):
+            rec["missing"] = True
+            state["sheets"][key] = rec
+            SHEET_NOTICES.append(f"表格中找不到工作表 “{name}”{gone}，本轮跳过这个工作表，数据库里的历史数据保留。"
+                                 f"现有工作表: {names}")
+        raise SheetNotFound(f"表格中找不到工作表 “{name}”{gone}。现有工作表: {names}")
+    title = str(sh.get("title") or "")
+    if _norm(title) != _norm(name) and _norm(rec.get("title")) != _norm(title):
+        log.warning("工作表 “%s” 已在 Lark 中改名为 “%s”（ID %s），按 ID 继续检测", name, title, sh.get("sheet_id"))
+        SHEET_NOTICES.append(f"工作表 “{name}” 在 Lark 中已改名为 “{title}”。已按工作表 ID 继续检测、回写，"
+                             f"数据库继续使用原来的数据表。config.yaml 里的 name 可以改成 “{title}”，不改也不影响。")
+    state["sheets"][key] = {"sheet_id": str(sh.get("sheet_id")), "title": title}
+    return sh
+
+
+def check_new_sheets(cfg, lark: LarkAPI, state: Dict[str, Any], cache: Dict[str, List[Dict[str, Any]]]) -> None:
+    """表格里新出现的、config 没有配置的工作表：只提醒一次，不自动检测。"""
+    for token in dict.fromkeys(sheet_token(cfg, s) for s in cfg["spreadsheet"]["sheets"]):
+        try:
+            sheets = _lark_sheets(lark, token, cache)
+        except Exception:  # noqa: BLE001
+            continue
+        bound = {v.get("sheet_id") for k, v in state["sheets"].items() if k.startswith(token + "|")}
+        bound |= {str(s.get("sheet_id")) for s in cfg["spreadsheet"]["sheets"] if s.get("sheet_id")}
+        names = {_norm(s["name"]) for s in cfg["spreadsheet"]["sheets"]}
+        known = set(state["known"].get(token) or [])
+        new = [x for x in sheets if str(x.get("sheet_id")) not in bound | known
+               and _norm(x.get("title")) not in names]
+        if new:
+            SHEET_NOTICES.append("表格中有以下工作表没有配置检测（只提醒一次，不会自动检测）："
+                                 + "、".join(str(x.get("title")) for x in new)
+                                 + "。需要检测的话，在 config.yaml 的 spreadsheet.sheets 里加上并重启服务。")
+        state["known"][token] = sorted(known | {str(x.get("sheet_id")) for x in sheets})
+
+
 def read_sheet(lark: LarkAPI, token: str, sconf: Dict[str, Any], header_rows: int,
-               max_rows: int, skip_keywords: Optional[List[str]] = None) -> SheetData:
-    sh = lark.find_sheet(token, sconf["name"])
+               max_rows: int, skip_keywords: Optional[List[str]] = None,
+               sh: Optional[Dict[str, Any]] = None) -> SheetData:
+    sh = sh or lark.find_sheet(token, sconf["name"])
     grid = sh.get("grid_properties") or {}
     nrows = min(int(grid.get("row_count") or max_rows), max_rows)
     cols = [sconf["domain_column"], sconf["result_column"], *sconf["notify_columns"]]
@@ -197,7 +302,7 @@ def read_sheet(lark: LarkAPI, token: str, sconf: Dict[str, Any], header_rows: in
         rows.append(Row(idx, raw, host, extras, prev, skipped))
     log.info("[%s] 读取到 %d 行域名（合法 %d，上次已判定异常不再检测 %d）", sconf["name"], len(rows),
              sum(1 for x in rows if x.host), sum(1 for x in rows if x.skipped))
-    return SheetData(sconf, sh["sheet_id"], rows, token)
+    return SheetData(sconf, sh["sheet_id"], rows, token, str(sh.get("title") or sconf["name"]))
 
 
 # ======================= 结果文字 =======================
@@ -755,8 +860,30 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
     sk = cfg.get("skip_known_bad") or {}
     kws = [str(k) for k in (sk.get("keywords") or DEFAULT_SKIP_KEYWORDS)] if sk.get("enabled", True) else None
     confs = select_sheets(cfg, sheet_names)
-    sheets = [read_sheet(lark, sheet_token(cfg, s), s, int(sp.get("header_rows", 1)),
-                         int(sp.get("max_rows", 5000)), kws) for s in confs]
+    state = load_sheet_state(cfg)
+    cache: Dict[str, List[Dict[str, Any]]] = {}
+    sheets: List[SheetData] = []
+    missing: List[str] = []
+    for s in confs:
+        token = sheet_token(cfg, s)
+        try:
+            sh = locate_sheet(lark, token, s, state, cache)
+        except SheetNotFound as e:          # 找不到的工作表跳过，不影响同一轮的其它工作表
+            log.error("%s", e)
+            missing.append(str(e))
+            continue
+        sheets.append(read_sheet(lark, token, s, int(sp.get("header_rows", 1)),
+                                 int(sp.get("max_rows", 5000)), kws, sh))
+    check_new_sheets(cfg, lark, state, cache)
+    if dry_run:
+        for msg in SHEET_NOTICES:
+            print("【工作表变化】" + msg)
+        SHEET_NOTICES.clear()
+    else:
+        save_sheet_state(cfg, state)
+    if not sheets:
+        log.error("本轮没有可检测的工作表，跳过：%s", "；".join(missing))
+        return ""
 
     hosts: List[str] = []
     for sd in sheets:
@@ -842,10 +969,14 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
         _stage("写入 MySQL")
         for sd in sheets:
             recs = db_records(cfg, sd, res, now, texts[sd.name], run_id)
-            n = _db_try(cfg, f"写入[{sd.name}]", store.insert_rows, sd.conf, sd.token, recs)
+            n = _db_try(cfg, f"写入[{sd.name}]", store.insert_rows, sd.conf, sd.token, recs, sd.sheet_id, sd.title,
+                         [str(x.get("title") or "") for x in cache.get(sd.token, [])])
             if n is not None:
                 log.info("[%s] 已写入 MySQL %d 行", sd.name, n)
 
+        SHEET_NOTICES.extend(getattr(store, "notices", None) or [])
+        if getattr(store, "notices", None):
+            store.notices.clear()
         purge_old(cfg, store, now.date())
 
     _stage("发送结果通知")
@@ -893,12 +1024,22 @@ def _mark_run_failed(msg: str) -> None:
             log.exception("更新检测批次状态失败")
 
 
+def _send_sheet_notices(cfg, send: bool) -> None:
+    msgs = list(SHEET_NOTICES)
+    SHEET_NOTICES.clear()
+    if msgs and send:
+        notify_error(cfg, "\n".join(msgs), "工作表变化")
+
+
 def safe_run(cfg, error_notify: bool = True, **kw) -> None:
     """error_notify=False 时出错也不发异常通知（--silent）；--no-notify 只关闭结果通知，异常照发。"""
     send_err = error_notify and not kw.get("dry_run")
     try:
         with FileLock(resolve_path(cfg.get("lock_file") or "wall_inspection.lock")):
-            run_once(cfg, **kw)
+            try:
+                run_once(cfg, **kw)
+            finally:
+                _send_sheet_notices(cfg, send_err)
     except RuntimeError as e:  # 含 BoceFatal / LarkError / 锁冲突
         log.error("%s", e)
         _mark_run_failed(str(e))
@@ -1077,6 +1218,47 @@ def show_schedule(cfg) -> None:
             print(f"  - {x['title']}  已发 {len(x.get('done') or [])} 个群  上次错误：{x.get('last_error', '（旧版本遗留）')}")
 
 
+def list_sheets_cmd(cfg) -> None:
+    lark = make_lark(cfg)
+    state = load_sheet_state(cfg)
+    cache: Dict[str, List[Dict[str, Any]]] = {}
+    store = None
+    if db_enabled(cfg):
+        try:
+            store = Storage(cfg["database"])
+            store.conn()
+        except Exception as e:  # noqa: BLE001
+            print(f"（连不上 MySQL，不显示数据表：{e}）")
+            store = None
+    used = {}
+    for s in cfg["spreadsheet"]["sheets"]:
+        token = sheet_token(cfg, s)
+        try:
+            sh = locate_sheet(lark, token, s, state, cache)
+            used[(token, str(sh["sheet_id"]))] = s
+        except SheetNotFound as e:
+            print(f"[config] {s['name']}: {e}")
+    SHEET_NOTICES.clear()
+    for token in dict.fromkeys(sheet_token(cfg, s) for s in cfg["spreadsheet"]["sheets"]):
+        print(f"\n表格 {token}：")
+        for sh in _lark_sheets(lark, token, cache):
+            sid = str(sh.get("sheet_id"))
+            s = used.get((token, sid))
+            line = f"  {sh.get('title')}  (sheet_id={sid})"
+            if s is None:
+                line += "  -> 未配置检测"
+            else:
+                line += f"  -> config: {s['name']}" + ("（已停用）" if not s.get("enabled", True) else "")
+                if store is not None:
+                    try:
+                        r = store._query("SELECT table_name FROM `sheet_bindings` "
+                                         "WHERE spreadsheet_token=%s AND sheet_id=%s", (token, sid))
+                        line += f"  数据表: {r[0]['table_name'] if r else '（首次检测时绑定）'}"
+                    except Exception:  # noqa: BLE001
+                        pass
+            print(line)
+
+
 def serve(cfg) -> None:
     z = tz(cfg)
     if cfg["schedule"].get("run_on_start"):
@@ -1139,6 +1321,8 @@ def main() -> None:
                     help="向异常通知群发送一条测试消息（不会发到结果通知群）")
     ap.add_argument("--test-result-notify", action="store_true",
                     help="向结果通知群发送一条测试消息（仅在需要验证结果群时使用）")
+    ap.add_argument("--list-sheets", action="store_true",
+                    help="列出表格里所有工作表的名称和 ID，以及对应 config 的哪一项（不扣波点、不发消息）")
     ap.add_argument("--show-schedule", action="store_true", help="显示每个工作表和周报的下次运行时间")
     ap.add_argument("--init-db", action="store_true", help="创建本服务的 MySQL 库和每个工作表的数据表")
     ap.add_argument("--report", action="store_true", help="立即生成周报 PDF")
@@ -1173,6 +1357,9 @@ def main() -> None:
         import mailer
         to = mailer.send_mail(cfg.get("mail") or {}, "被墙/污染检测 测试邮件", "邮件配置正常 ✅（这是测试邮件）")
         print("测试邮件已发送：" + ", ".join(to))
+        return
+    if a.list_sheets:
+        list_sheets_cmd(cfg)
         return
     if a.send_pending:
         r = flush_pending(cfg)

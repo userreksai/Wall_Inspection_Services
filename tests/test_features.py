@@ -40,7 +40,7 @@ class MemStore:
     def finish_run(self, run_id, status, boce_calls=0, error="", finished=None):
         self.runs[run_id].update(status=status, calls=boce_calls, error=error)
 
-    def insert_rows(self, sconf, token, rows):
+    def insert_rows(self, sconf, token, rows, sheet_id=None, title=None, live_titles=None):
         self.rows.setdefault(sconf["name"], []).extend(rows)
         return len(rows)
 
@@ -167,7 +167,7 @@ class TestStoreRecords(unittest.TestCase):
         lark = FakeLark({"VTY": [["域名"], ["ok.com"]]})
 
         class Broken(MemStore):
-            def insert_rows(self, *a):
+            def insert_rows(self, *a, **k):
                 raise RuntimeError("db down")
         errs, sent = [], []
         with mock.patch.object(main, "send_notify", lambda *a: sent.append(1)), \
@@ -545,6 +545,110 @@ class TestMySQL(unittest.TestCase):
         self.st.purge(cfg["spreadsheet"]["sheets"], 60, today)
         self.assertEqual(len(self.st.fetch_rows(vty, today - dt.timedelta(days=90), today)), 2)
 
+    # ---- 工作表 ID 绑定 / 改名 / 迁移 ----
+    def _old_table(self, table, sheet_name, rows):
+        """模拟旧版本按名称建的表"""
+        st = self.st
+        st.conn()
+        st._exec(storage.SHEET_TABLE_SQL.format(table=table), ("old",))
+        st._exec("INSERT INTO sheet_tables (sheet_name, table_name) VALUES (%s, %s)", (sheet_name, table))
+        for day, dom in rows:
+            st._exec(f"INSERT INTO `{table}` (check_time, check_date, sheet_row, domain) VALUES (%s,%s,2,%s)",
+                     (f"{day} 04:00:00", day, dom))
+
+    def _domains(self, table):
+        return sorted((str(r["check_date"]), r["domain"]) for r in self.st._query(f"SELECT * FROM `{table}`"))
+
+    def fresh(self):
+        return storage.Storage(self.dbcfg)
+
+    def test_rename_adopts_old_table_by_overlap(self):
+        """VTY 改名为 VTY-中国站，旧库没记录 ID：按域名重合认出旧表，接过来并改成新表名"""
+        self._old_table("sheet_vty", "VTY", [("2026-12-19", "a.com"), ("2026-12-20", "b.com")])
+        self._old_table("sheet_other", "已删除的表", [("2026-12-19", "zzz.com")])
+        st = self.fresh()
+        t = st.resolve_table({"name": "VTY-中国站"}, "tok", "s1", "VTY-中国站", {"a.com", "b.com", "c.com"},
+                             ["VTY-中国站", "20261115购买"])
+        want = storage.default_table_name("VTY-中国站")
+        self.assertEqual(t, want)
+        self.assertFalse(st.table_exists("sheet_vty"))
+        self.assertEqual(self._domains(want), [("2026-12-19", "a.com"), ("2026-12-20", "b.com")])
+        self.assertTrue(st.table_exists("sheet_other"))                      # 不相干的旧表不动
+        self.assertTrue(any("由 “VTY” 改名而来" in n for n in st.notices))
+        # 再次解析（新进程）走绑定，表不变；周报按名称也能找到
+        self.assertEqual(self.fresh().resolve_table({"name": "VTY-中国站"}, "tok", "s1", "VTY-中国站"), want)
+        self.assertEqual(self.fresh().resolve_table({"name": "VTY-中国站"}), want)
+
+    def test_merge_when_new_table_already_created(self):
+        """升级前旧版本已经按新名字建了表（12-23 那轮）：把 sheet_vty 的历史合并进去，不重复"""
+        new_t = storage.default_table_name("VTY-中国站")
+        self._old_table("sheet_vty", "VTY", [("2026-12-19", "a.com"), ("2026-12-20", "b.com")])
+        self._old_table(new_t, "VTY-中国站", [("2026-12-23", "a.com"), ("2026-12-23", "b.com")])
+        st = self.fresh()
+        t = st.resolve_table({"name": "VTY-中国站"}, "tok", "s1", "VTY-中国站", {"a.com", "b.com"}, ["VTY-中国站"])
+        self.assertEqual(t, new_t)
+        self.assertEqual(self._domains(new_t), [("2026-12-19", "a.com"), ("2026-12-20", "b.com"),
+                                                ("2026-12-23", "a.com"), ("2026-12-23", "b.com")])
+        self.assertFalse(st.table_exists("sheet_vty"))
+        self.assertTrue(st.table_exists("sheet_vty_merged"))                 # 旧表留作备份，不删除
+        self.assertTrue(any("合并" in n for n in st.notices))
+        # 再合并一次也不会重复（备份表不再是候选）
+        self.assertEqual(len(self._domains(new_t)), 4)
+
+    def test_low_overlap_not_merged(self):
+        self._old_table("sheet_vty", "VTY", [("2026-12-19", "a.com")])
+        st = self.fresh()
+        t = st.resolve_table({"name": "新表"}, "tok", "s9", "新表", {"x.com", "y.com"}, ["新表"])
+        self.assertNotEqual(t, "sheet_vty")
+        self.assertEqual(self._domains("sheet_vty"), [("2026-12-19", "a.com")])
+        self.assertTrue(any("没有自动合并" in n for n in st.notices))
+
+    def test_later_rename_follows(self):
+        st = self.fresh()
+        st.conn()
+        t1 = st.ensure_sheet_table({"name": "VTY"}, "tok", "s1", "VTY")
+        self.assertEqual(t1, "sheet_vty")
+        st._exec("INSERT INTO sheet_vty (check_time, check_date, sheet_row, domain) "
+                 "VALUES ('2026-12-20 04:00', '2026-12-20', 2, 'a.com')")
+        t2 = self.fresh().resolve_table({"name": "VTY"}, "tok", "s1", "VTY 新名")
+        self.assertEqual(t2, storage.default_table_name("VTY 新名"))
+        self.assertEqual(self._domains(t2), [("2026-12-20", "a.com")])
+        # 新建一个叫 VTY 的工作表（另一个 ID）：用新表，不碰已绑定的表
+        t3 = self.fresh().ensure_sheet_table({"name": "VTY"}, "tok", "s2", "VTY", {"a.com"}, ["VTY", "VTY 新名"])
+        self.assertEqual(t3, "sheet_vty")
+        self.assertEqual(self._domains(t3), [])
+
+    def test_config_still_old_name(self):
+        """config 里还是 VTY（没改），Lark 已是 VTY-中国站：按 ID 接上旧表并改名，周报按 VTY 也能找到"""
+        self._old_table("sheet_vty", "VTY", [("2026-12-19", "a.com")])
+        t = self.fresh().resolve_table({"name": "VTY"}, "tok", "s1", "VTY-中国站", {"a.com"}, ["VTY-中国站"])
+        want = storage.default_table_name("VTY-中国站")
+        self.assertEqual(t, want)
+        self.assertEqual(self.fresh().resolve_table({"name": "VTY"}), want)
+        self.assertEqual(self._domains(want), [("2026-12-19", "a.com")])
+
+    def test_explicit_db_table_wins(self):
+        self.st.conn()
+        t = self.fresh().resolve_table({"name": "VTY-中国站", "db_table": "sheet_keep"}, "tok", "s1", "VTY-中国站")
+        self.assertEqual(t, "sheet_keep")
+        self.assertEqual(self.fresh().resolve_table({"name": "VTY-中国站", "db_table": "sheet_keep"},
+                                                    "tok", "s1", "又改名"), "sheet_keep")   # 写了 db_table 不改名
+
+    def test_end_to_end_rename(self):
+        self._old_table("sheet_vty", "VTY", [("2026-12-19", "bad-wall.com")])
+        cfg = load_cfg()
+        cfg["database"] = dict(self.dbcfg, enabled=True)
+        cfg["spreadsheet"]["sheets"][2]["name"] = "VTY-中国站"     # 线上现状：config 已改成新名，旧库只有 sheet_vty
+        meta = [{"sheet_id": "sv", "title": "VTY-中国站", "key": "vty"}]
+        lark = RenameLark({"vty": [["域名"], ["bad-wall.com"], ["ok.com"]]}, meta)
+        main.SHEET_NOTICES.clear()
+        st = self.fresh()
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY-中国站"], store=st)
+        want = storage.default_table_name("VTY-中国站")
+        self.assertEqual(len(self._domains(want)), 3)
+        self.assertTrue(any("改名而来" in n for n in main.SHEET_NOTICES))
+        main.SHEET_NOTICES.clear()
 
 if __name__ == "__main__":
     unittest.main()
@@ -611,3 +715,86 @@ class TestSendRetry(unittest.TestCase):
                 main.run_once(cfg, lark=lark, client=boce.BoceClient("k", sleep=lambda s: None, session=FakeSession()))
         self.assertEqual(calls, ["https://main", "https://vty"])
         self.assertEqual(len(main._load_pending(cfg)), 1)
+
+
+class RenameLark(FakeLark):
+    """工作表有固定 ID，可以改名/删除"""
+
+    def __init__(self, data, meta):
+        super().__init__(data)
+        self.meta = meta        # [{"sheet_id", "title", "key"}]，key 是 data 里的名字
+
+    def list_sheets(self, token):
+        return [{"sheet_id": m["sheet_id"], "title": m["title"],
+                 "grid_properties": {"row_count": 100, "column_count": 10}} for m in self.meta]
+
+    def read_range(self, token, rng):
+        sid = rng.split("!")[0]
+        key = next(m["key"] for m in self.meta if m["sheet_id"] == sid)
+        return self.sheets.get(key, [["域名", "检测结果"]])
+
+
+class TestSheetFollow(unittest.TestCase):
+    def setUp(self):
+        self.cfg = load_cfg()
+        main.SHEET_NOTICES.clear()
+        self.meta = [{"sheet_id": "s15", "title": "20261115购买", "key": "15"},
+                     {"sheet_id": "s22", "title": "20261122购买", "key": "22"},
+                     {"sheet_id": "sv", "title": "VTY", "key": "vty"},
+                     {"sheet_id": "s5", "title": "Sheet5", "key": "x"}]
+        self.lark = RenameLark({"vty": [["域名"], ["bad-wall.com"]], "15": [["域名"], ["ok.com"]]}, self.meta)
+        self.st = __import__("test_features").MemStore()
+
+    def run_vty(self, names=("VTY",)):
+        with mock.patch.object(main, "send_notify", lambda *a: None):
+            main.run_once(self.cfg, lark=self.lark, client=client(), sheet_names=list(names), store=self.st)
+
+    def test_rename_follows_id(self):
+        self.run_vty()
+        self.assertEqual(len(main.SHEET_NOTICES), 1)                  # 首次：Sheet5 未配置，提醒一次
+        self.assertIn("Sheet5", main.SHEET_NOTICES[0])
+        main.SHEET_NOTICES.clear()
+        self.meta[2]["title"] = "VTY-中国站"                            # 在 Lark 里改名
+        self.lark.writes.clear()
+        self.run_vty()
+        self.assertIn("B2", dict(self.lark.writes["sv"]))              # 照常回写到同一个工作表
+        self.assertEqual(len(main.SHEET_NOTICES), 1)
+        self.assertIn("改名为 “VTY-中国站”", main.SHEET_NOTICES[0])
+        main.SHEET_NOTICES.clear()
+        self.run_vty()
+        self.assertEqual(main.SHEET_NOTICES, [])                       # 只提醒一次
+        # config 里也改成新名字：按名称找到同一个 ID
+        self.cfg["spreadsheet"]["sheets"][2]["name"] = "VTY-中国站"
+        self.run_vty(["VTY-中国站"])
+        self.assertEqual(main.SHEET_NOTICES, [])
+
+    def test_missing_sheet_skipped_others_run(self):
+        self.run_vty(["VTY", "20261115购买"])
+        main.SHEET_NOTICES.clear()
+        del self.meta[2]                                                # VTY 被删除
+        self.lark.writes.clear()
+        self.run_vty(["VTY", "20261115购买"])
+        self.assertIn("s15", self.lark.writes)                          # 其它工作表照常检测
+        self.assertEqual(len(main.SHEET_NOTICES), 1)
+        self.assertIn("找不到工作表 “VTY”", main.SHEET_NOTICES[0])
+        main.SHEET_NOTICES.clear()
+        self.run_vty(["VTY"])                                           # 只剩它：跳过，不再重复提醒
+        self.assertEqual(main.SHEET_NOTICES, [])
+
+    def test_fixed_sheet_id(self):
+        self.cfg["spreadsheet"]["sheets"][2]["sheet_id"] = "sv"
+        self.cfg["spreadsheet"]["sheets"][2]["name"] = "随便写"
+        self.run_vty(["随便写"])
+        self.assertIn("sv", self.lark.writes)
+
+    def test_notices_go_to_error_group(self):
+        errs = []
+        self.cfg["lock_file"] = os.path.join(tempfile.mkdtemp(), "l.lock")
+        with mock.patch.object(main, "send_notify", lambda *a: None), \
+                mock.patch.object(main, "make_lark", lambda c: self.lark), \
+                mock.patch.object(main, "make_storage", lambda c: None), \
+                mock.patch.object(main, "make_boce", lambda c: client()), \
+                mock.patch.object(main, "notify_error", lambda c, m, stage="": errs.append((stage, m))):
+            main.safe_run(self.cfg, sheet_names=["VTY"])
+        self.assertEqual([e[0] for e in errs], ["工作表变化"])
+        self.assertEqual(main.SHEET_NOTICES, [])

@@ -2,6 +2,7 @@
 import copy
 import datetime as dt
 import os
+import tempfile
 import sys
 import unittest
 from unittest import mock
@@ -67,6 +68,10 @@ class FakeLark:
         return {"sheet_id": "id_" + title, "title": title,
                 "grid_properties": {"row_count": 100, "column_count": 10}}
 
+    def list_sheets(self, token):
+        names = list(dict.fromkeys(list(self.sheets) + ["20261115购买", "20261122购买", "VTY"]))
+        return [self.find_sheet(token, n) for n in names]
+
     def read_range(self, token, rng):
         sid = rng.split("!")[0]
         return self.sheets.get(sid[3:], [["域名", "检测结果"]])
@@ -84,7 +89,9 @@ def load_cfg():
     with open(p, "w", encoding="utf-8") as f:
         yaml.safe_dump(raw, f, allow_unicode=True)
     try:
-        return main.load_config(p)
+        cfg = main.load_config(p)
+        cfg["sheet_state_file"] = os.path.join(tempfile.mkdtemp(), "sheet_ids.json")
+        return cfg
     finally:
         os.remove(p)
 
