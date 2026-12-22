@@ -16,7 +16,11 @@ log = logging.getLogger("lark")
 
 
 class LarkError(RuntimeError):
-    pass
+    """code: Lark 返回的错误码；"network" = 网络错误/超时；"http" = 返回的不是 JSON（如 5xx 网关错误）"""
+
+    def __init__(self, msg: str, code: Any = None):
+        super().__init__(msg)
+        self.code = code
 
 
 def col_letter(n: int) -> str:
@@ -142,8 +146,8 @@ class LarkAPI:
             if code in (99991400, 90217) and attempt < 2:  # 频率限制
                 time.sleep(3 * (attempt + 1))
                 continue
-            raise LarkError(f"{method} {path} 返回错误: {last}")
-        raise LarkError(f"{method} {path} 多次重试失败: {last}")
+            raise LarkError(f"{method} {path} 返回错误: {last}", code)
+        raise LarkError(f"{method} {path} 多次重试失败: {last}", "network")
 
     # ---------- 表格 ----------
     def list_sheets(self, spreadsheet_token: str) -> List[Dict[str, Any]]:
@@ -215,11 +219,14 @@ def send_webhook(url: str, title: str, lines: List[List[Dict[str, Any]]],
         key = f"{ts}\n{secret}".encode("utf-8")
         body["timestamp"] = ts
         body["sign"] = base64.b64encode(hmac.new(key, b"", digestmod=hashlib.sha256).digest()).decode()
-    r = requests.post(url, json=body, timeout=timeout)
+    try:
+        r = requests.post(url, json=body, timeout=timeout)
+    except requests.RequestException as e:
+        raise LarkError(f"webhook 网络错误: {e}", "network")
     try:
         data = r.json()
     except ValueError:
-        raise LarkError(f"webhook 返回非 JSON: HTTP {r.status_code}")
+        raise LarkError(f"webhook 返回非 JSON: HTTP {r.status_code}", "http")
     code = data.get("code", data.get("StatusCode", 0))
     if code not in (0, None):
-        raise LarkError(f"webhook 发送失败: {data}")
+        raise LarkError(f"webhook 发送失败: {data}", code)

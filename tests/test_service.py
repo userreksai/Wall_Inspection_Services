@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import boce  # noqa: E402
 import main  # noqa: E402
+
+main._sleep = lambda s: None   # 测试里不真的等待发送间隔/重试
 from domains import normalize_domain  # noqa: E402
 from lark_api import cell_text, col_index, col_letter, normalize_base_url  # noqa: E402
 

@@ -142,6 +142,13 @@ notify:
   send_times: []
   send_weekdays: [1, 2, 3, 4, 5, 6, 7]  # send_times 在哪些天生效，1=周一 … 7=周日
   pending_file: "pending_notify.json"   # 暂存文件
+  # ---- 发送节奏与失败补发（不写时用下面的默认值）----
+  send_interval_seconds: 5            # 同一个群（同一个机器人地址 / chat_id）两条消息之间至少间隔几秒，不同的群互不等待；0 = 不等待
+  send_retry_delays: [5, 15, 30]      # 遇到 Lark 限流(11232)、Lark 内部错误(19006)、网络错误时，依次等这些秒数后重试；[] = 不重试
+                                      # 地址错误、签名错误等重试也不会好的错误不重试，直接记为失败
+  retry_pending_minutes: 10           # 重试后仍失败的通知存进 pending_file，每隔几分钟补发一次，只补没收到的群（已收到的群不重复发）；0 = 不自动补发
+  pending_expire_hours: 48            # 超过几小时仍没发出去的通知放弃补发，并发到异常通知群；0 = 一直补发
+  # 一条通知某个群失败不会挡住后面的通知和其它群；第一次失败和最终放弃时各发一次异常通知（不会每次补发都刷屏）
   send_results: true                  # false = 不发检测结果通知（只写日志），出错时的异常通知照常发送
   notify_skipped: false               # true = 通知里逐个列出“之前已异常、本轮未检测”的域名；false 只显示数量
   notify_failed: true                 # 是否在通知里列出本轮没拿到结果的域名（超时、平台错误）

@@ -314,28 +314,94 @@ def _configured(target: Dict[str, Any]) -> bool:
     return bool(webhooks_of(target) or chats_of(target))
 
 
+# 发送失败时值得自动重试的错误：11232 限流、19006 Lark 内部错误、99991400/90217 应用接口限流，
+# 以及网络错误和非 JSON 返回。地址错误、签名错误等重试也不会好，直接报错。
+RETRY_CODES = {11232, 19006, 99991400, 90217, "network", "http"}
+_LAST_SEND: Dict[str, float] = {}   # 每个机器人/群上次发送的时间（time.monotonic）
+_sleep = time.sleep
+
+
+def _retryable(e: Exception) -> bool:
+    return getattr(e, "code", None) in RETRY_CODES
+
+
+def send_interval(cfg) -> float:
+    return max(0.0, float((cfg.get("notify") or {}).get("send_interval_seconds", 5) or 0))
+
+
+def retry_delays(cfg) -> List[float]:
+    raw = (cfg.get("notify") or {}).get("send_retry_delays", [5, 15, 30])
+    return [max(0.0, float(x)) for x in (raw if isinstance(raw, list) else [raw]) if x is not None]
+
+
+def _throttle(cfg, key: str) -> None:
+    """同一个机器人/群两次发送之间至少隔 send_interval_seconds 秒，不同的群互不等待。"""
+    last = _LAST_SEND.get(key)
+    if last is not None:
+        wait = last + send_interval(cfg) - time.monotonic()
+        if wait > 0:
+            _sleep(wait)
+
+
+def _dests(cfg, lark: Optional[LarkAPI], target: Dict[str, Any], title: str,
+           lines: List[List[Dict[str, Any]]]):
+    """target 里的每个群：(唯一标识, 日志里显示的名字, 发送函数)"""
+    out = []
+    for url, secret in webhooks_of(target):
+        out.append(("hook:" + url, f"webhook …{url[-12:]}",
+                    lambda url=url, secret=secret: send_webhook(url, title, lines, secret)))
+    holder = {"lark": lark}
+
+    def by_app(chat):
+        holder["lark"] = holder["lark"] or make_lark(cfg)
+        holder["lark"].send_post(chat, title, lines)
+    for chat in chats_of(target):
+        out.append(("chat:" + chat, f"群 {chat}", lambda chat=chat: by_app(chat)))
+    return out
+
+
+def _deliver(cfg, lark: Optional[LarkAPI], target: Dict[str, Any], title: str,
+             lines: List[List[Dict[str, Any]]], skip=()) -> Tuple[List[str], List[Tuple[str, str, str]]]:
+    """逐个群发送（跳过 skip 里已发成功的群），可重试的错误按 send_retry_delays 等待后重试。
+    返回 (发成功的群标识, [(群标识, 名字, 错误)])；某个群失败不影响其它群。"""
+    ok: List[str] = []
+    errors: List[Tuple[str, str, str]] = []
+    delays = retry_delays(cfg)
+    for key, desc, fn in _dests(cfg, lark, target, title, lines):
+        if key in skip:
+            continue
+        attempt = 0
+        while True:
+            _throttle(cfg, key)
+            try:
+                fn()
+                _LAST_SEND[key] = time.monotonic()
+                ok.append(key)
+                break
+            except Exception as e:  # noqa: BLE001
+                _LAST_SEND[key] = time.monotonic()
+                if attempt < len(delays) and _retryable(e):
+                    log.warning("%s 发送失败（%s），%g 秒后第 %d 次重试", desc, e, delays[attempt], attempt + 1)
+                    _sleep(delays[attempt])
+                    attempt += 1
+                    continue
+                log.error("%s 发送失败：%s", desc, e)
+                errors.append((key, desc, str(e)))
+                break
+    return ok, errors
+
+
+def _errors_text(errors: List[Tuple[str, str, str]]) -> str:
+    return "；".join(f"{desc}: {msg}" for _, desc, msg in errors)
+
+
 def _send_to(cfg, lark: Optional[LarkAPI], target: Dict[str, Any], title: str,
              lines: List[List[Dict[str, Any]]]) -> bool:
     """发到 target 里配置的所有 webhook 和 chat_id。某一个失败不影响其它，全部发完后再报错。"""
-    sent = False
-    errors: List[str] = []
-    for url, secret in webhooks_of(target):
-        try:
-            send_webhook(url, title, lines, secret)
-            sent = True
-        except Exception as e:  # noqa: BLE001
-            log.error("webhook …%s 发送失败：%s", url[-12:], e)
-            errors.append(f"webhook …{url[-12:]}: {e}")
-    for chat in chats_of(target):
-        try:
-            (lark or make_lark(cfg)).send_post(chat, title, lines)
-            sent = True
-        except Exception as e:  # noqa: BLE001
-            log.error("群 %s 发送失败：%s", chat, e)
-            errors.append(f"{chat}: {e}")
+    ok, errors = _deliver(cfg, lark, target, title, lines)
     if errors:
-        raise LarkError(f"{len(errors)} 个群发送失败（其余已发送）：" + "；".join(errors))
-    return sent
+        raise LarkError(f"{len(errors)} 个群发送失败（其余已发送）：" + _errors_text(errors))
+    return bool(ok)
 
 
 def sheet_target(cfg, sconf: Dict[str, Any]) -> Dict[str, Any]:
@@ -375,12 +441,29 @@ def pending_path(cfg) -> str:
     return resolve_path(cfg["notify"].get("pending_file") or "pending_notify.json")
 
 
+def retry_minutes(cfg) -> int:
+    return max(0, int(cfg["notify"].get("retry_pending_minutes", 10) or 0))
+
+
+def expire_hours(cfg) -> float:
+    return max(0.0, float(cfg["notify"].get("pending_expire_hours", 48) or 0))
+
+
 def _load_pending(cfg) -> List[Dict[str, Any]]:
+    """读取暂存通知。兼容旧版本写的文件：旧条目没有 created/tries，视为之前已发送失败、需要补发的通知。"""
     p = pending_path(cfg)
     if not os.path.exists(p):
         return []
     with open(p, encoding="utf-8") as f:
-        return json.load(f) or []
+        items = json.load(f) or []
+    now = time.time()
+    for it in items:
+        if "created" not in it:
+            it["created"] = now
+            it["retry"] = True
+        it.setdefault("done", [])
+        it.setdefault("tries", 0)
+    return items
 
 
 def _save_pending(cfg, items: List[Dict[str, Any]]) -> None:
@@ -396,41 +479,100 @@ def _save_pending(cfg, items: List[Dict[str, Any]]) -> None:
 
 
 def queue_notify(cfg, title: str, lines: List[List[Dict[str, Any]]],
-                 target: Optional[Dict[str, Any]] = None) -> None:
-    """结果通知先存到 pending 文件（服务重启也不会丢），到 notify.send_times 再发。"""
+                 target: Optional[Dict[str, Any]] = None, done: Optional[List[str]] = None,
+                 retry: bool = False) -> None:
+    """结果通知先存到 pending 文件（服务重启也不会丢），到 notify.send_times 再发。
+    retry=True 表示这条已经发过但有群失败（done 是已发成功的群），由定时补发只补没收到的群。"""
     items = _load_pending(cfg)
-    items.append({"title": title, "lines": lines, "target": target})
+    items.append({"title": title, "lines": lines, "target": target, "created": time.time(),
+                  "done": list(done or []), "tries": 1 if retry else 0, "retry": retry})
     _save_pending(cfg, items)
-    log.info("结果通知已暂存，将在 %s 发送（当前待发 %d 条）", "/".join(notify_times(cfg)), len(items))
+    if retry:
+        log.info("有群发送失败，已暂存，每 %d 分钟补发一次（当前待发 %d 条）", retry_minutes(cfg), len(items))
+    else:
+        log.info("结果通知已暂存，将在 %s 发送（当前待发 %d 条）", "/".join(notify_times(cfg)), len(items))
 
 
-def flush_pending(cfg, lark: Optional[LarkAPI] = None) -> int:
-    """把暂存的结果通知按检测先后逐条发出，返回发送条数。发送失败的留到下次。"""
+def _needs_retry(it: Dict[str, Any]) -> bool:
+    return bool(it.get("retry") or it.get("tries"))
+
+
+@dataclass
+class FlushResult:
+    sent: int = 0                                     # 全部群都已发成功的条数
+    failed: List[str] = field(default_factory=list)   # 仍有群没发成功、留待补发的（首次失败才列出）
+    still: int = 0                                    # 仍留在暂存里待补发的条数
+    expired: List[str] = field(default_factory=list)  # 超过 pending_expire_hours 放弃补发的
+
+
+def flush_pending(cfg, lark: Optional[LarkAPI] = None, retry_only: bool = False) -> FlushResult:
+    """把暂存的结果通知按检测先后逐条发出。
+    某条有群发送失败时只把这条留下（记住哪些群已发成功），继续发后面的，不会卡住整个队列；
+    retry_only=True（定时补发）时只处理之前发送失败的条目，还没到发送时间的不动。"""
     items = _load_pending(cfg)
-    sent = 0
+    res = FlushResult()
+    keep: List[Dict[str, Any]] = []
+    limit = expire_hours(cfg) * 3600
+    now = time.time()
+    done_n = 0                                        # 已处理完的条数（出意外时其余原样保留）
     try:
         for it in items:
-            send_notify(cfg, lark, it["title"], it["lines"], it.get("target"))
-            sent += 1
+            if retry_only and not _needs_retry(it):
+                keep.append(it)
+            elif limit and now - float(it.get("created", now)) > limit:
+                log.error("暂存通知超过 %g 小时仍未发出，放弃：%s", expire_hours(cfg), it["title"])
+                res.expired.append(it["title"])
+            else:
+                target = it.get("target") or cfg["notify"]
+                ok, errors = _deliver(cfg, lark, target, it["title"], it["lines"], skip=set(it["done"]))
+                it["done"] = list(it["done"]) + ok
+                it["tries"] = int(it.get("tries") or 0) + 1
+                if errors:
+                    it["last_error"] = _errors_text(errors)
+                    keep.append(it)
+                    if it["tries"] == 1:              # 只在第一次失败时报到异常群，补发失败不重复刷屏
+                        res.failed.append(f"{it['title']}（{it['last_error']}）")
+                else:
+                    if not it["done"]:
+                        log.warning("结果通知群的 webhook_url 和 chat_id 都没配置，未发送通知：%s", it["title"])
+                    res.sent += 1
+            done_n += 1
     finally:
-        _save_pending(cfg, items[sent:])
+        _save_pending(cfg, keep + items[done_n:])
+    res.still = sum(1 for x in keep if _needs_retry(x))
     if items:
-        log.info("暂存的结果通知已发送 %d/%d 条", sent, len(items))
-    return sent
+        log.info("暂存的结果通知：发送 %d 条，待补发 %d 条，放弃 %d 条", res.sent, res.still, len(res.expired))
+    return res
 
 
-def safe_flush(cfg) -> None:
+def safe_flush(cfg, retry_only: bool = False) -> None:
     try:
-        flush_pending(cfg)
+        r = flush_pending(cfg, retry_only=retry_only)
     except Exception as e:  # noqa: BLE001
         log.exception("发送暂存的结果通知失败")
         notify_error(cfg, f"{type(e).__name__}: {e}", "定时发送结果通知")
+        return
+    msgs = []
+    if r.failed:
+        msgs.append("以下结果通知有群发送失败（已自动重试），每 %d 分钟补发一次，只补没收到的群：\n"
+                    % retry_minutes(cfg) + "\n".join(r.failed))
+    if r.expired:
+        msgs.append("以下结果通知超过 %g 小时仍未发出，已放弃：\n" % expire_hours(cfg) + "\n".join(r.expired))
+    if msgs:
+        notify_error(cfg, "\n".join(msgs), "发送结果通知")
 
 
 def send_notify(cfg, lark: Optional[LarkAPI], title: str, lines: List[List[Dict[str, Any]]],
                 target: Optional[Dict[str, Any]] = None) -> None:
-    """检测结果 -> 结果通知群（target 为空时用全局 notify.webhook_url / notify.chat_id）"""
-    if not _send_to(cfg, lark, target or cfg["notify"], title, lines):
+    """检测结果 -> 结果通知群（target 为空时用全局 notify.webhook_url / notify.chat_id）。
+    有群发送失败时，把这条存起来由定时补发只补这些群，然后报错。"""
+    target = target or cfg["notify"]
+    ok, errors = _deliver(cfg, lark, target, title, lines)
+    if errors:
+        queue_notify(cfg, title, lines, target, done=ok, retry=True)
+        raise LarkError(f"{len(errors)} 个群发送失败（其余已发送，失败的每 {retry_minutes(cfg)} 分钟自动补发）："
+                        + _errors_text(errors))
+    if not ok:
         log.warning("结果通知群的 webhook_url 和 chat_id 都没配置，未发送通知：%s", title)
 
 
@@ -713,6 +855,7 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
         t = sheet_target(cfg, sd.conf)
         groups.setdefault(_target_key(t), (t, []))[1].append(sd)
     texts_out = []
+    notify_errors: List[str] = []
     for target, group in groups.values():
         title, lines, text = build_notification(cfg, group, res, now, target.get("title") or "")
         texts_out.append(text)
@@ -721,8 +864,11 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
             if notify_times(cfg) and not notify_now:
                 queue_notify(cfg, title, lines, target)
             else:
-                send_notify(cfg, lark, title, lines, target)
-                log.info("结果通知已发送：%s", ",".join(sd.name for sd in group))
+                try:
+                    send_notify(cfg, lark, title, lines, target)
+                    log.info("结果通知已发送：%s", ",".join(sd.name for sd in group))
+                except Exception as e:  # noqa: BLE001  一个群失败不影响其它群，本轮结束后再报错
+                    notify_errors.append(f"{','.join(sd.name for sd in group)}: {e}")
     if not (notify and cfg["notify"].get("send_results", True)):
         log.info("结果通知未发送（--no-notify 或 notify.send_results=false），内容见上方日志")
     text = "\n\n".join(texts_out)
@@ -731,6 +877,9 @@ def run_once(cfg, dry_run: bool = False, write: bool = True, notify: bool = True
                 finished=dt.datetime.now(tz(cfg)))
     CURRENT_RUN.update(store=None, id=None, client=None)
     log.info("本轮完成，boce 请求 %d 次", client.calls)
+    if notify_errors:
+        _stage("发送结果通知")
+        raise LarkError("检测已完成，但结果通知发送失败：" + "；".join(notify_errors))
     return text
 
 
@@ -871,7 +1020,23 @@ def initial_jobs(cfg, now: dt.datetime) -> Dict[str, dt.datetime]:
         jobs["report"] = next_report(cfg, now)
     if notify_times(cfg):
         jobs["notify"] = next_notify(cfg, now)
+    r = next_retry(cfg, now)
+    if r:
+        jobs["retry"] = r
     return jobs
+
+
+def next_retry(cfg, now: dt.datetime) -> Optional[dt.datetime]:
+    """暂存里有发送失败待补发的通知时，retry_pending_minutes 分钟后补发；没有则不安排。"""
+    mins = retry_minutes(cfg)
+    if mins <= 0:
+        return None
+    try:
+        pending = [x for x in _load_pending(cfg) if _needs_retry(x)]
+    except Exception:  # noqa: BLE001
+        log.exception("读取暂存通知失败")
+        return None
+    return now + dt.timedelta(minutes=mins) if pending else None
 
 
 def next_notify(cfg, now: dt.datetime) -> dt.datetime:
@@ -901,6 +1066,15 @@ def show_schedule(cfg) -> None:
               f"（当前待发 {len(_load_pending(cfg))} 条）")
     else:
         print("结果通知: 每轮检测完立即发送")
+    print(f"发送节奏: 同一个群至少间隔 {send_interval(cfg):g} 秒；限流/Lark 内部错误/网络错误时等待 "
+          f"{'、'.join(f'{d:g}' for d in retry_delays(cfg)) or '（不重试）'} 秒重试")
+    retry = [x for x in _load_pending(cfg) if _needs_retry(x)]
+    if retry:
+        r = next_retry(cfg, now)
+        print(f"待补发（之前发送失败）{len(retry)} 条，"
+              + (f"下次补发 {r:%Y-%m-%d %H:%M}" if r else "retry_pending_minutes=0，不自动补发，可手动 --send-pending"))
+        for x in retry:
+            print(f"  - {x['title']}  已发 {len(x.get('done') or [])} 个群  上次错误：{x.get('last_error', '（旧版本遗留）')}")
 
 
 def serve(cfg) -> None:
@@ -927,15 +1101,26 @@ def serve(cfg) -> None:
             safe_report(cfg)
         if "notify" in due:
             safe_flush(cfg)
+        elif "retry" in due:
+            safe_flush(cfg, retry_only=True)
         after = dt.datetime.now(z)
         for k in due:
             if k == "report":
                 jobs[k] = next_report(cfg, after)
             elif k == "notify":
                 jobs[k] = next_notify(cfg, after)
+            elif k == "retry":
+                continue
             else:
                 s = select_sheets(cfg, [k[6:]])[0]
                 jobs[k] = next_run(cfg, after, sheet_schedule(cfg, s))
+        if "retry" in due or "retry" not in jobs:
+            # 发送失败待补发的通知：每 retry_pending_minutes 分钟补发一次，全部发完就不再安排
+            r = next_retry(cfg, after)
+            if r:
+                jobs["retry"] = r
+            else:
+                jobs.pop("retry", None)
 
 
 # ======================= 入口 =======================
@@ -990,7 +1175,10 @@ def main() -> None:
         print("测试邮件已发送：" + ", ".join(to))
         return
     if a.send_pending:
-        print(f"已发送 {flush_pending(cfg)} 条暂存的结果通知")
+        r = flush_pending(cfg)
+        print(f"已发送 {r.sent} 条暂存的结果通知，仍待补发 {r.still} 条，超时放弃 {len(r.expired)} 条")
+        for f in r.failed:
+            print("发送失败：" + f)
         return
     if a.report:
         start = dt.datetime.strptime(a.report_start, "%Y-%m-%d").date() if a.report_start else None
@@ -999,8 +1187,8 @@ def main() -> None:
     if a.test_result_notify:
         for t in all_result_targets(cfg):
             names = "、".join(t["sheets"])
-            send_notify(cfg, None, "被墙/污染检测 测试通知",
-                        [[{"tag": "text", "text": f"结果通知群配置正常 ✅ 本群接收：{names}"}]], t)
+            _send_to(cfg, None, t, "被墙/污染检测 测试通知",
+                     [[{"tag": "text", "text": f"结果通知群配置正常 ✅ 本群接收：{names}"}]])
             print(f"结果通知群（{names}）：已发送")
         return
     if a.test_notify:
