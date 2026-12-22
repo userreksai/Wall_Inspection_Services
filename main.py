@@ -1259,8 +1259,48 @@ def list_sheets_cmd(cfg) -> None:
             print(line)
 
 
+def sync_tables(cfg, lark: Optional[LarkAPI] = None, store: Optional[Storage] = None) -> List[str]:
+    """按 Lark 当前的工作表，把 MySQL 里的数据表对应好（绑定 ID、改名、认领/合并旧表、新建空表）。
+    只读 Lark 表格、只写本服务自己的库，不调用 boce、不扣波点。返回每个工作表的结果说明。"""
+    lark = lark or make_lark(cfg)
+    store = store if store is not None else Storage(cfg["database"])
+    sp = cfg["spreadsheet"]
+    state = load_sheet_state(cfg)
+    cache: Dict[str, List[Dict[str, Any]]] = {}
+    out: List[str] = []
+    for s in select_sheets(cfg):
+        token = sheet_token(cfg, s)
+        try:
+            sh = locate_sheet(lark, token, s, state, cache)
+            sd = read_sheet(lark, token, s, int(sp.get("header_rows", 1)), int(sp.get("max_rows", 5000)), None, sh)
+            table = store.ensure_sheet_table(s, token, sd.sheet_id, sd.title, {r.host for r in sd.rows if r.host},
+                                             [str(x.get("title") or "") for x in cache.get(token, [])])
+            out.append(f"{s['name']}（Lark: {sd.title}，ID {sd.sheet_id}）-> {store.db}.{table}")
+        except SheetNotFound as e:
+            out.append(f"{s['name']}: {e}")
+    check_new_sheets(cfg, lark, state, cache)
+    save_sheet_state(cfg, state)
+    SHEET_NOTICES.extend(store.notices)
+    store.notices.clear()
+    return out
+
+
+def safe_sync(cfg, send: bool = True) -> None:
+    """服务启动时对应一次数据表；Lark 或 MySQL 暂时不可用只记日志，不影响启动，检测写库时会再补做。"""
+    if not db_enabled(cfg):
+        return
+    try:
+        for line in sync_tables(cfg):
+            log.info("数据表对应：%s", line)
+    except Exception:  # noqa: BLE001
+        log.exception("启动时对应数据表失败（不影响服务运行，检测写库时会再处理）")
+    finally:
+        _send_sheet_notices(cfg, send)
+
+
 def serve(cfg) -> None:
     z = tz(cfg)
+    safe_sync(cfg)
     if cfg["schedule"].get("run_on_start"):
         safe_run(cfg)
     jobs = initial_jobs(cfg, dt.datetime.now(z))
@@ -1324,7 +1364,8 @@ def main() -> None:
     ap.add_argument("--list-sheets", action="store_true",
                     help="列出表格里所有工作表的名称和 ID，以及对应 config 的哪一项（不扣波点、不发消息）")
     ap.add_argument("--show-schedule", action="store_true", help="显示每个工作表和周报的下次运行时间")
-    ap.add_argument("--init-db", action="store_true", help="创建本服务的 MySQL 库和每个工作表的数据表")
+    ap.add_argument("--init-db", "--sync-tables", dest="init_db", action="store_true",
+                    help="按 Lark 当前工作表对应 MySQL 数据表（建库建表、改名、认领/合并旧表），只读 Lark，不扣波点")
     ap.add_argument("--report", action="store_true", help="立即生成周报 PDF")
     ap.add_argument("--report-start", help="周报开始日期 YYYY-MM-DD，默认为今天往前 report.days 天")
     ap.add_argument("--no-mail", action="store_true", help="生成周报但不发邮件")
@@ -1349,9 +1390,13 @@ def main() -> None:
         return
     if a.init_db:
         st = Storage(cfg["database"])
-        for s in cfg["spreadsheet"]["sheets"]:
-            print(f"{s['name']} -> {st.db}.{st.ensure_sheet_table(s, sheet_token(cfg, s))}")
-        print(f"库 {st.db} 已就绪（含 sheet_tables / check_runs / weekly_reports）")
+        st.conn()
+        for line in sync_tables(cfg, store=st):
+            print(line)
+        for msg in SHEET_NOTICES:
+            print("【变化】" + msg)
+        _send_sheet_notices(cfg, False)
+        print(f"库 {st.db} 已就绪（含 sheet_bindings / sheet_tables / check_runs / weekly_reports）")
         return
     if a.test_mail:
         import mailer

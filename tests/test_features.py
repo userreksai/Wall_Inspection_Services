@@ -649,6 +649,27 @@ class TestMySQL(unittest.TestCase):
         self.assertEqual(len(self._domains(want)), 3)
         self.assertTrue(any("改名而来" in n for n in main.SHEET_NOTICES))
         main.SHEET_NOTICES.clear()
+    def test_sync_on_start(self):
+        """启动时（--init-db / 服务启动）就按 Lark 对应好：sheet_vty 认领并改名，不调用 boce"""
+        self._old_table("sheet_vty", "VTY", [("2026-12-19", "bad-wall.com")])
+        self._old_table(storage.default_table_name("20261115购买"), "20261115购买", [("2026-12-19", "ok.com")])
+        cfg = load_cfg()
+        cfg["database"] = dict(self.dbcfg, enabled=True)
+        cfg["spreadsheet"]["sheets"][2]["name"] = "VTY-中国站"
+        meta = [{"sheet_id": "s15", "title": "20261115购买", "key": "15"},
+                {"sheet_id": "s22", "title": "20261122购买", "key": "22"},
+                {"sheet_id": "sv", "title": "VTY-中国站", "key": "vty"}]
+        lark = RenameLark({"vty": [["域名"], ["bad-wall.com"], ["new.com"]], "15": [["域名"], ["ok.com"]]}, meta)
+        main.SHEET_NOTICES.clear()
+        with mock.patch.object(main, "make_boce", lambda c: self.fail("不应调用 boce")):
+            lines = main.sync_tables(cfg, lark=lark, store=self.fresh())
+        want = storage.default_table_name("VTY-中国站")
+        self.assertTrue(any(want in x for x in lines), lines)
+        self.assertEqual(self._domains(want), [("2026-12-19", "bad-wall.com")])
+        self.assertFalse(self.st.table_exists("sheet_vty"))
+        self.assertEqual(self._domains(storage.default_table_name("20261115购买")), [("2026-12-19", "ok.com")])
+        self.assertTrue(any("改名而来" in n for n in main.SHEET_NOTICES))
+        main.SHEET_NOTICES.clear()
 
 if __name__ == "__main__":
     unittest.main()
@@ -798,3 +819,16 @@ class TestSheetFollow(unittest.TestCase):
             main.safe_run(self.cfg, sheet_names=["VTY"])
         self.assertEqual([e[0] for e in errs], ["工作表变化"])
         self.assertEqual(main.SHEET_NOTICES, [])
+
+
+class TestSafeSync(unittest.TestCase):
+    def test_failure_does_not_block_start(self):
+        cfg = load_cfg()
+        cfg["database"]["enabled"] = True
+        with mock.patch.object(main, "sync_tables", mock.Mock(side_effect=RuntimeError("mysql down"))):
+            main.safe_sync(cfg)                         # 不抛异常
+
+    def test_skipped_when_db_disabled(self):
+        cfg = load_cfg()
+        with mock.patch.object(main, "sync_tables", lambda *a, **k: self.fail("不应执行")):
+            main.safe_sync(cfg)
