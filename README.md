@@ -236,6 +236,15 @@ notify:
 暂存在 `pending_notify.json`，服务重启不丢；到点时检测还没跑完的，跑完立刻补发。异常通知始终立即发送。
 `--show-schedule` 会显示下次发送时间和待发条数，`--send-pending` 立即发出暂存的通知。
 
+### 发送失败与补发
+
+- 同一个群两条消息之间至少隔 `notify.send_interval_seconds`（默认 5）秒，不同的群互不等待。
+- 遇到 Lark 限流（11232）、Lark 内部错误（19006）或网络错误，按 `notify.send_retry_delays`（默认 5、15、30 秒）自动重试；地址或签名错误不重试。
+- 重试后仍失败：这条通知留在 `pending_notify.json`，**不会挡住后面的通知和其它群**；每 `notify.retry_pending_minutes`（默认 10）分钟补发一次，只补没收到的群。
+- 超过 `notify.pending_expire_hours`（默认 48）小时仍未发出就放弃。第一次失败和放弃时各发一次异常通知。
+- `--show-schedule` 会列出待补发的通知和上次错误。旧版本留下的暂存通知升级后也会自动补发。
+- 注意：如果 Lark 报错但消息其实已经送达，重试会让群里多收到一条。
+
 ### MySQL 数据留存
 
 ```yaml

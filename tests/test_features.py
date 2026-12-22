@@ -21,6 +21,8 @@ import report  # noqa: E402
 import storage  # noqa: E402
 from test_service import FakeLark, FakeSession, load_cfg  # noqa: E402
 
+main._sleep = lambda s: None   # 测试里不真的等待发送间隔/重试
+
 
 class MemStore:
     """内存版 Storage，接口与 storage.Storage 相同。"""
@@ -318,31 +320,101 @@ class TestDeferredNotify(unittest.TestCase):
     def test_queue_then_flush(self):
         cfg = self.cfg
         sent = []
+        cfg["notify"]["webhook_url"] = "https://main"
         lark = FakeLark({"VTY": [["域名"], ["bad-wall.com"]]})
-        with mock.patch.object(main, "send_notify", lambda c, lk, t, lines, target=None: sent.append(t)):
+        with mock.patch.object(main, "send_webhook", lambda url, t, lines, secret="": sent.append(t)):
             main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
             main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
             self.assertEqual(sent, [])                              # 检测完不立即发
             self.assertEqual(len(main._load_pending(cfg)), 2)
-            self.assertEqual(main.flush_pending(cfg), 2)
+            self.assertEqual(main.flush_pending(cfg).sent, 2)
             self.assertEqual(len(sent), 2)
             self.assertFalse(os.path.exists(cfg["notify"]["pending_file"]))
             main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"], notify_now=True)
             self.assertEqual(len(sent), 3)                          # 手动 --once 立即发
 
-    def test_flush_keeps_unsent_on_failure(self):
+    def test_flush_failure_does_not_block_queue(self):
+        """一条里某个群失败：后面的照发；只保留失败的那条，补发时只补失败的群，已成功的群不重复。"""
         cfg = self.cfg
-        main._save_pending(cfg, [{"title": "a", "lines": []}, {"title": "b", "lines": []}])
+        cfg["notify"]["send_retry_delays"] = []
+        t2 = {"webhook_url": ["https://ok", "https://bad"]}
+        main._save_pending(cfg, [{"title": "a", "lines": [], "target": {"webhook_url": "https://ok"}},
+                                 {"title": "b", "lines": [], "target": t2},
+                                 {"title": "c", "lines": [], "target": {"webhook_url": "https://ok"}}])
         calls = []
+        down = {"https://bad"}
 
-        def fail_second(c, lk, t, lines, target=None):
-            calls.append(t)
-            if t == "b":
-                raise RuntimeError("webhook down")
-        with mock.patch.object(main, "send_notify", fail_second):
-            with self.assertRaises(RuntimeError):
-                main.flush_pending(cfg)
-        self.assertEqual([x["title"] for x in main._load_pending(cfg)], ["b"])
+        def hook(url, title, lines, secret=""):
+            calls.append((title, url))
+            if url in down:
+                raise main.LarkError("webhook 发送失败: internal error", 19006)
+        with mock.patch.object(main, "send_webhook", hook):
+            r = main.flush_pending(cfg)
+            self.assertEqual(r.sent, 2)
+            self.assertEqual(len(r.failed), 1)
+            self.assertIn("internal error", r.failed[0])
+            self.assertEqual(calls, [("a", "https://ok"), ("b", "https://ok"), ("b", "https://bad"),
+                                     ("c", "https://ok")])
+            left = main._load_pending(cfg)
+            self.assertEqual([x["title"] for x in left], ["b"])
+            self.assertEqual(left[0]["done"], ["hook:https://ok"])
+            # 补发：仍失败时不再重复报异常
+            calls.clear()
+            r = main.flush_pending(cfg, retry_only=True)
+            self.assertEqual((r.sent, r.failed, r.still), (0, [], 1))
+            self.assertEqual(calls, [("b", "https://bad")])
+            # 恢复后补发成功，只发失败的那个群
+            down.clear()
+            calls.clear()
+            r = main.flush_pending(cfg, retry_only=True)
+            self.assertEqual(r.sent, 1)
+            self.assertEqual(calls, [("b", "https://bad")])
+            self.assertFalse(os.path.exists(cfg["notify"]["pending_file"]))
+
+    def test_retry_only_skips_not_yet_due(self):
+        cfg = self.cfg
+        main.queue_notify(cfg, "today", [], {"webhook_url": "https://ok"})
+        sent = []
+        with mock.patch.object(main, "send_webhook", lambda url, title, lines, secret="": sent.append(title)):
+            r = main.flush_pending(cfg, retry_only=True)
+        self.assertEqual((sent, r.sent), ([], 0))
+        self.assertEqual(len(main._load_pending(cfg)), 1)
+        self.assertIsNone(main.next_retry(cfg, dt.datetime.now(main.tz(cfg))))
+
+    def test_legacy_pending_file(self):
+        """旧版本写的 pending 文件（没有 created/done/tries）：能读取，并作为待补发处理。"""
+        cfg = self.cfg
+        import json
+        with open(cfg["notify"]["pending_file"], "w", encoding="utf-8") as f:
+            json.dump([{"title": "old", "lines": [], "target": {"webhook_url": "https://ok"}}], f)
+        now = dt.datetime.now(main.tz(cfg))
+        self.assertEqual(main.next_retry(cfg, now), now + dt.timedelta(minutes=10))
+        self.assertIn("retry", main.initial_jobs(cfg, now))
+        sent = []
+        with mock.patch.object(main, "send_webhook", lambda url, title, lines, secret="": sent.append(title)):
+            r = main.flush_pending(cfg, retry_only=True)
+        self.assertEqual((sent, r.sent), (["old"], 1))
+
+    def test_expired_dropped(self):
+        cfg = self.cfg
+        main._save_pending(cfg, [{"title": "stale", "lines": [], "target": {"webhook_url": "https://ok"},
+                                  "created": 0, "done": [], "tries": 1}])
+        with mock.patch.object(main, "send_webhook", lambda *a, **k: self.fail("不应发送")):
+            r = main.flush_pending(cfg, retry_only=True)
+        self.assertEqual(r.expired, ["stale"])
+        self.assertFalse(os.path.exists(cfg["notify"]["pending_file"]))
+
+    def test_safe_flush_reports_once(self):
+        cfg = self.cfg
+        cfg["notify"]["send_retry_delays"] = []
+        main.queue_notify(cfg, "x", [], {"webhook_url": "https://bad"})
+        errs = []
+        with mock.patch.object(main, "send_webhook", mock.Mock(side_effect=main.LarkError("down", 19006))), \
+                mock.patch.object(main, "notify_error", lambda c, msg, stage="": errs.append(msg)):
+            main.safe_flush(cfg)
+            main.safe_flush(cfg, retry_only=True)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("补发", errs[0])
 
     def test_notify_job(self):
         cfg = self.cfg
@@ -386,9 +458,12 @@ class TestPerSheetNotify(unittest.TestCase):
         with mock.patch.object(main, "send_notify", lambda *a: None):
             main.run_once(cfg, lark=lark, client=client(), sheet_names=["VTY"])
         sent = []
-        with mock.patch.object(main, "_send_to", lambda c, lk, target, t, lines: sent.append(target) or True):
-            main.flush_pending(cfg)
-        self.assertEqual(main.chats_of(sent[0]), ["oc_vty"])
+
+        class L:
+            def send_post(self, chat, title, lines):
+                sent.append(chat)
+        main.flush_pending(cfg, lark=L())
+        self.assertEqual(sent, ["oc_vty"])
 
     def test_targets_listing(self):
         cfg = load_cfg()
@@ -473,3 +548,66 @@ class TestMySQL(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSendRetry(unittest.TestCase):
+    def setUp(self):
+        self.cfg = load_cfg()
+        self.cfg["notify"]["pending_file"] = os.path.join(tempfile.mkdtemp(), "p.json")
+        main._LAST_SEND.clear()
+        self.waits = []
+        self._old = main._sleep
+        main._sleep = self.waits.append
+        self.addCleanup(lambda: setattr(main, "_sleep", self._old))
+
+    def test_retry_on_rate_limit_then_ok(self):
+        n = {"c": 0}
+
+        def hook(url, title, lines, secret=""):
+            n["c"] += 1
+            if n["c"] <= 2:
+                raise main.LarkError("frequency limited", 11232)
+        with mock.patch.object(main, "send_webhook", hook):
+            main.send_notify(self.cfg, None, "t", [], {"webhook_url": "https://a"})
+        self.assertEqual(n["c"], 3)
+        self.assertEqual(self.waits[:1], [5.0])
+        self.assertIn(15.0, self.waits)
+        self.assertFalse(os.path.exists(self.cfg["notify"]["pending_file"]))
+
+    def test_no_retry_on_bad_config(self):
+        hook = mock.Mock(side_effect=main.LarkError("sign match fail", 19021))
+        with mock.patch.object(main, "send_webhook", hook):
+            with self.assertRaises(main.LarkError):
+                main.send_notify(self.cfg, None, "t", [], {"webhook_url": "https://a"})
+        self.assertEqual(hook.call_count, 1)
+        left = main._load_pending(self.cfg)                 # 失败的群留待补发
+        self.assertEqual(len(left), 1)
+        self.assertEqual(left[0]["tries"], 1)
+
+    def test_interval_per_bot(self):
+        self.cfg["notify"]["send_interval_seconds"] = 5
+        with mock.patch.object(main, "send_webhook", lambda *a, **k: None):
+            main.send_notify(self.cfg, None, "t1", [], {"webhook_url": ["https://a", "https://b"]})
+            self.assertEqual(self.waits, [])                # 不同的群互不等待
+            main.send_notify(self.cfg, None, "t2", [], {"webhook_url": "https://a"})
+        self.assertEqual(len(self.waits), 1)                # 同一个群第二条要等
+        self.assertTrue(4 < self.waits[0] <= 5)
+
+    def test_run_once_one_group_fail_others_sent(self):
+        cfg = self.cfg
+        cfg["notify"]["send_retry_delays"] = []
+        cfg["notify"]["webhook_url"] = "https://main"
+        cfg["spreadsheet"]["sheets"][2]["notify"] = {"webhook_url": "https://vty"}
+        lark = FakeLark({"20261115购买": [["域名"], ["bad-wall.com"]], "20261122购买": [["域名"]],
+                         "VTY": [["域名"], ["bad-pol.com"]]})
+        calls = []
+
+        def hook(url, title, lines, secret=""):
+            calls.append(url)
+            if url == "https://main":
+                raise main.LarkError("internal error", 19006)
+        with mock.patch.object(main, "send_webhook", hook):
+            with self.assertRaises(main.LarkError):
+                main.run_once(cfg, lark=lark, client=boce.BoceClient("k", sleep=lambda s: None, session=FakeSession()))
+        self.assertEqual(calls, ["https://main", "https://vty"])
+        self.assertEqual(len(main._load_pending(cfg)), 1)
