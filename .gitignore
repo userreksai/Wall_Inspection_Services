@@ -9,3 +9,4 @@ __pycache__/
 *.pyc
 reports/
 pending_notify.json
+sheet_ids.json
