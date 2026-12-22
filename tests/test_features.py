@@ -670,6 +670,68 @@ class TestMySQL(unittest.TestCase):
         self.assertEqual(self._domains(storage.default_table_name("20261115购买")), [("2026-12-19", "ok.com")])
         self.assertTrue(any("改名而来" in n for n in main.SHEET_NOTICES))
         main.SHEET_NOTICES.clear()
+    def _count(self, table, where="1=1"):
+        """用新连接查询，确认数据确实落库"""
+        import pymysql
+        c = self.dbcfg
+        conn = pymysql.connect(host=c["host"], port=c["port"], user=c["user"], password=c["password"],
+                               database=self.DB, charset="utf8mb4")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) FROM `{table}` WHERE {where}")
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
+
+    def _old_rows(self, table, sheet_name, run_id, check_time, domains):
+        st = self.st
+        st.conn()
+        st._exec(storage.SHEET_TABLE_SQL.format(table=table), ("old",))
+        st._exec("INSERT INTO sheet_tables (sheet_name, table_name) VALUES (%s, %s) "
+                 "ON DUPLICATE KEY UPDATE table_name=table_name", (sheet_name, table))
+        for i, d in enumerate(domains):
+            st._exec(f"INSERT INTO `{table}` (run_id, check_time, check_date, sheet_row, domain) "
+                     f"VALUES (%s,%s,%s,%s,%s)", (run_id, check_time, check_time[:10], i + 2, d))
+
+    def test_shared_domains_not_merged_into_other_sheet(self):
+        """线上 bug 复现：20261115购买 和 VTY 有大量相同域名，且都有 12-20 的数据。
+        不能把 sheet_vty 并进 20261115 的表；VTY-中国站 要接上 sheet_vty。"""
+        doms = [f"d{i}.com" for i in range(20)]
+        t15 = storage.default_table_name("20261115购买")
+        self._old_rows(t15, "20261115购买", 1, "2026-12-20 05:00:00", doms)
+        self._old_rows("sheet_vty", "VTY", 3, "2026-12-20 06:00:00", doms)
+        cfg = load_cfg()
+        cfg["database"] = dict(self.dbcfg, enabled=True)
+        cfg["spreadsheet"]["sheets"][2]["name"] = "VTY-中国站"
+        meta = [{"sheet_id": "s15", "title": "20261115购买", "key": "15"},
+                {"sheet_id": "s22", "title": "20261122购买", "key": "22"},
+                {"sheet_id": "sv", "title": "VTY-中国站", "key": "vty"}]
+        rows = [["域名"]] + [[d] for d in doms]
+        lark = RenameLark({"vty": rows, "15": rows}, meta)
+        main.SHEET_NOTICES.clear()
+        main.sync_tables(cfg, lark=lark, store=self.fresh())
+        main.SHEET_NOTICES.clear()
+        want = storage.default_table_name("VTY-中国站")
+        self.assertEqual(self._count(t15), 20)                         # 20261115 的表没被并入别的数据
+        self.assertEqual(self._count(want), 20)
+        self.assertEqual(self._count(want, "run_id=3"), 20)
+        self.assertFalse(self.st.table_exists("sheet_vty"))
+        # 再次对应（服务启动又跑一次）不会产生重复
+        main.sync_tables(cfg, lark=lark, store=self.fresh())
+        main.SHEET_NOTICES.clear()
+        self.assertEqual((self._count(t15), self._count(want)), (20, 20))
+
+    def test_merge_into_empty_existing_table(self):
+        """新名字的表已存在但为空：旧数据要全部复制过去（新连接核对），旧表才改名为备份"""
+        want = storage.default_table_name("VTY-中国站")
+        self._old_rows("sheet_vty", "VTY", 3, "2026-12-20 06:00:00", ["a.com", "b.com", "c.com"])
+        self._old_rows(want, "VTY-中国站", None, "2026-12-21 06:00:00", [])
+        st = self.fresh()
+        t = st.resolve_table({"name": "VTY-中国站"}, "tok", "sv", "VTY-中国站", {"a.com", "b.com"}, ["VTY-中国站"])
+        self.assertEqual(t, want)
+        self.assertEqual(self._count(want), 3)
+        self.assertEqual(self._count("sheet_vty_merged"), 3)
+        self.assertFalse(st.table_exists("sheet_vty"))
 
 if __name__ == "__main__":
     unittest.main()

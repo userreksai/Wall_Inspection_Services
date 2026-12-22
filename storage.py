@@ -263,6 +263,16 @@ class Storage:
                     or not self.table_exists(t):
                 continue
             orphans.append((r["sheet_name"], t))
+        if primary and orphans:
+            # 工作表已有自己的表时，只有“旧表数据全部早于这张表的第一条数据”（即这张表是改名之后才建的）才可能合并，
+            # 防止把别的工作表的旧表（时间上重叠）误并进来
+            first = self._query(f"SELECT MIN(check_date) AS d FROM `{primary}`")[0]["d"]
+            keep = []
+            for old_name, t in orphans:
+                last = self._query(f"SELECT MAX(check_date) AS d FROM `{t}`")[0]["d"]
+                if first is None or (last is not None and last < first):
+                    keep.append((old_name, t))
+            orphans = keep
         best = None
         if orphans and domains:
             scored = []
@@ -310,11 +320,16 @@ class Storage:
         self._exec(SHEET_TABLE_SQL.format(table=dst), (f"Lark 工作表数据",))
         self._ready.add(dst)
         cols = ", ".join(f"`{c}`" for c in ROW_COLUMNS)
-        n = 0
+        same = ("d.check_time=s.check_time AND d.domain=s.domain AND d.sheet_row=s.sheet_row "
+                "AND d.run_id<=>s.run_id")
         with self.conn().cursor() as cur:
-            n = cur.execute(f"INSERT INTO `{dst}` ({cols}) SELECT {cols} FROM `{src}` s WHERE NOT EXISTS ("
-                            f"SELECT 1 FROM `{dst}` d WHERE d.check_time=s.check_time AND d.domain=s.domain "
-                            f"AND d.sheet_row=s.sheet_row)")
+            n = cur.execute(f"INSERT INTO `{dst}` ({cols}) SELECT {cols} FROM `{src}` s "
+                            f"WHERE NOT EXISTS (SELECT 1 FROM `{dst}` d WHERE {same})")
+            # 核对：旧表每一行在新表里都能找到，才把旧表改名为备份；否则保留旧表并报错
+            cur.execute(f"SELECT COUNT(*) FROM `{src}` s WHERE NOT EXISTS (SELECT 1 FROM `{dst}` d WHERE {same})")
+            missing = cur.fetchone()[0]
+            if missing:
+                raise RuntimeError(f"合并 {src} -> {dst} 后核对发现 {missing} 行没有复制过去，旧表保持不动")
             bak = self._backup_name(src)
             if self.table_exists(bak):
                 bak = (src[:48] + "_merged_" + dt.datetime.now().strftime("%m%d%H%M"))[:64]
