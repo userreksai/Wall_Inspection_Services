@@ -302,7 +302,7 @@ report:
 所以“12-14 VTY 被墙 N 个”是当天真实的异常总数。
 
 邮件在 `mail` 段配置（`SMTP_HOST`、`SMTP_PORT`、`SMTP_SECURITY`、`SMTP_USERNAME`、`SMTP_AUTH_CODE`、
-`MAIL_RECIPIENTS`、`MAIL_CC`、`MAIL_SUBJECT`、`MAIL_SENDER_NAME`），PDF 作为附件，正文是每天的文字摘要。
+`MAIL_RECIPIENTS`、`MAIL_CC`、`MAIL_SUBJECT`、`MAIL_SENDER_NAME`），PDF 作为附件，正文按工作表列出汇总和本周被墙、被污染的域名（每天的明细在 PDF 里）。
 PDF 同时保存在 `report.output_dir`（默认 `reports/`）。
 
 ```bash

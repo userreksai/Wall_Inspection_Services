@@ -228,6 +228,22 @@ class TestReport(unittest.TestCase):
         self.assertEqual(report.period_for(dt.date(2026, 12, 21), 7, dt.date(2026, 12, 1)),
                          (dt.date(2026, 12, 1), dt.date(2026, 12, 7)))
 
+    def test_text_summary(self):
+        start, end = dt.date(2026, 12, 14), dt.date(2026, 12, 20)
+        rows = self.sample() + [rec(17, "d.com", suspected=1), rec(17, "a.com", suspected=1)]
+        sums = [report.summarize("VTY", rows, {"c.com"}, start, end),
+                report.SheetSummary("坏表", [], error="db down"),
+                report.summarize("BTY", [rec(14, "ok.com")], set(), start, end)]
+        self.assertEqual(report.text_summary("周报", start, end, sums), "\n".join([
+            "周报", "统计区间：2026-12-14 ~ 2026-12-20", "",
+            "【VTY】检测域名 4 个，异常域名 4 个（被墙/疑似 3，被污染 2，本周新增 3）",
+            "被墙 [a.com,b.com,d.com(疑似)]",
+            "污染 [a.com,c.com]", "",
+            "【坏表】读取数据失败：db down", "",
+            "【BTY】检测域名 1 个，异常域名 0 个（被墙/疑似 0，被污染 0，本周新增 0）",
+            "被墙 [空]",
+            "污染 [空]"]))
+
     def test_run_report_pdf_and_mail(self):
         cfg = load_cfg()
         st = MemStore()

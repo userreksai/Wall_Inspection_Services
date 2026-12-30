@@ -86,6 +86,8 @@ class SheetSummary:
     polluted_domains: int = 0
     new_abnormal: int = 0
     bad_list: List[BadDomain] = field(default_factory=list)
+    walled_list: List[str] = field(default_factory=list)     # 本周出现过被墙/疑似被墙的域名，仅疑似的带“(疑似)”
+    polluted_list: List[str] = field(default_factory=list)   # 本周出现过被污染的域名
     error: str = ""
 
 
@@ -148,13 +150,16 @@ def summarize(name: str, rows: Sequence[Dict[str, Any]], before_bad: Set[str],
     order = {"被墙+被污染": 0, "疑似被墙+被污染": 1, "被墙": 2, "疑似被墙": 3, "被污染": 4}
     bad.sort(key=lambda b: (not b.new, order.get(b.status, 9), b.domain))
 
-    walled = {r["domain"] for r in rows if r.get("is_walled") or r.get("is_suspected")}
+    confirmed = {r["domain"] for r in rows if r.get("is_walled")}
+    walled = confirmed | {r["domain"] for r in rows if r.get("is_suspected")}
     polluted = {r["domain"] for r in rows if r.get("is_polluted")}
     return SheetSummary(
         name=name, days=stats, domains=len({r["domain"] for r in rows}),
         checks=sum(checks.values()), abnormal_domains=len(first_bad),
         walled_domains=len(walled), polluted_domains=len(polluted),
-        new_abnormal=sum(1 for b in bad if b.new), bad_list=bad)
+        new_abnormal=sum(1 for b in bad if b.new), bad_list=bad,
+        walled_list=[d if d in confirmed else f"{d}(疑似)" for d in sorted(walled)],
+        polluted_list=sorted(polluted))
 
 
 def period_for(today: dt.date, days: int = 7, start: Optional[dt.date] = None):
@@ -166,20 +171,19 @@ def period_for(today: dt.date, days: int = 7, start: Optional[dt.date] = None):
 
 
 def text_summary(title: str, start: dt.date, end: dt.date, sums: List[SheetSummary]) -> str:
+    """周报邮件正文：每个工作表一行汇总 + 本周被墙、被污染的域名；每天的明细只在 PDF 里。"""
     lines = [f"{title}", f"统计区间：{start:%Y-%m-%d} ~ {end:%Y-%m-%d}", ""]
     for s in sums:
         if s.error:
             lines.append(f"【{s.name}】读取数据失败：{s.error}")
+            lines.append("")
             continue
         lines.append(f"【{s.name}】检测域名 {s.domains} 个，异常域名 {s.abnormal_domains} 个"
                      f"（被墙/疑似 {s.walled_domains}，被污染 {s.polluted_domains}，本周新增 {s.new_abnormal}）")
-        for d in s.days:
-            if d.domains:
-                lines.append(f"  {d.date:%m-%d} 周{WEEKDAY_CN[d.date.weekday()]}：检测 {d.domains}，"
-                             f"被墙 {d.walled}，疑似被墙 {d.suspected}，被污染 {d.polluted}，异常 {d.abnormal}")
+        lines.append(f"被墙 [{','.join(s.walled_list) or '空'}]")
+        lines.append(f"污染 [{','.join(s.polluted_list) or '空'}]")
         lines.append("")
-    lines.append("详细数据见附件 PDF。")
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip()
 
 
 # ======================= PDF =======================
